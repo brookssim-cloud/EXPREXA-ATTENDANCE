@@ -710,7 +710,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-07c';
+  const APP_BUILD = '2026-12-07d';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -2359,6 +2359,7 @@
             <span class="tag">Admin</span>
           </div>
           <div class="subline">${CURRENT_ADMIN.isOwner ? 'Owner' : escapeHtml(CURRENT_ADMIN.name) + ' &middot; Admin'}
+            &middot; <span class="mono" style="opacity:.75;">v${APP_BUILD}</span>
             &middot; <a href="#" id="adm-logout" style="color:inherit;text-decoration:underline;">Log out</a></div>
         </div>
         <div class="tabs-wrap"><div class="tabs">
@@ -3554,6 +3555,7 @@
   // the oldest still-unpaid one onward are read (kept in epx_meta/unpaid as
   // "from"), and the result is saved there for the red counts on the tabs.
   const UNPAID_SINCE = '2026-12-01';
+  const UNPAID_V = 2;
   const addDaysStr = (str, n) => { const [y,m,d] = str.split('-').map(Number); const t = new Date(y, m-1, d + n); return todayStr(t); };
   // When a worked day is due to be paid, by the worker's payment term.
   function payDueDate(dateStr, term){
@@ -3589,11 +3591,14 @@
         const paid = (g.clockIn && g.clockIn.paidPv) || (g.clockOut && g.clockOut.paidPv);
         if(paid) return;
         const w = findW(g.name, g.workerId);
+        // Only people paid by the day through vouchers belong here. Monthly
+        // staff are paid through payroll, and someone with no daily rate is
+        // not on base pay at all, so neither is a missed day.
+        if(w && w.paymentTerm === 'monthly') return;
+        const rate = w && w.dailyRate != null && Number(w.dailyRate) > 0 ? Number(w.dailyRate) : null;
+        if(rate == null) return;
         if(g.status === 'Complete'){
-          const rate = w && w.dailyRate != null ? Number(w.dailyRate) : null;
-          const e = add(base, w, g.name);
-          if(rate == null) e.problems.push({ d: g.date, why: 'No daily rate set' });
-          else e.days.push({ d: g.date, pay: rate });
+          add(base, w, g.name).days.push({ d: g.date, pay: rate });
           if(!earliest || g.date < earliest) earliest = g.date;
         } else {
           add(base, w, g.name).problems.push({ d: g.date, why: g.status });
@@ -3609,6 +3614,7 @@
       reqs.forEach(r => { const k = (r.workerId || r.name) + '||' + r.date; (per[k] || (per[k] = { r, hours: 0 })).hours += Number(r.hours) || 0; });
       Object.values(per).forEach(({ r, hours }) => {
         const w = findW(r.name, r.workerId);
+        if(w && w.paymentTerm === 'monthly') return;
         const rate = w && w.otRatePerHour != null ? Number(w.otRatePerHour) : null;
         const e = add(out, w, r.name);
         if(rate == null) e.problems.push({ d: r.date, why: 'No outsource rate set' });
@@ -3621,7 +3627,7 @@
       e.total = Math.round(e.days.reduce((s,x) => s + x.pay, 0) * 100) / 100;
       return e;
     }).filter(e => e.days.length || e.problems.length).sort((a,b) => b.overdue - a.overdue || a.name.localeCompare(b.name));
-    const res = { v: 1, date: today, since: UNPAID_SINCE, from: null, base: tidy(base), out: tidy(out), builtAt: new Date().toISOString() };
+    const res = { v: UNPAID_V, date: today, since: UNPAID_SINCE, from: null, base: tidy(base), out: tidy(out), builtAt: new Date().toISOString() };
     res.from = earliest ? (earliest < from ? from : earliest) : (addDaysStr(last, 1) > from ? addDaysStr(last, 1) : from);
     res.overdueBase = res.base.reduce((n,e) => n + e.overdue, 0);
     res.overdueOut = res.out.reduce((n,e) => n + e.overdue, 0);
@@ -3633,7 +3639,7 @@
     try{
       const d = await db.collection('epx_meta').doc('unpaid').get();
       const v = d.exists ? d.data() : null;
-      if(v && v.v === 1 && v.date === shiftDateStr() && v.since === UNPAID_SINCE) return v;
+      if(v && v.v === UNPAID_V && v.date === shiftDateStr() && v.since === UNPAID_SINCE) return v;
     }catch(e){}
     return computeUnpaid();
   }
@@ -3662,6 +3668,7 @@
     const fmtD = d => { const [y,m,dd] = d.split('-'); return dd + '/' + m; };
     box.innerHTML = `
       <h3>${overdue ? '⚠️' : '💰'} Unpaid ${kind === 'out' ? 'outsource' : 'worked'} days since ${fmtD(UNPAID_SINCE)}</h3>
+      <div style="font-size:11px;color:var(--muted);margin:-4px 0 8px;">Monthly-paid staff are not listed — they are paid through payroll.</div>
       ${!payable.length && !probs.length ? `<div style="color:var(--green);font-weight:600;">✓ Every ${kind === 'out' ? 'approved outsource' : 'worked'} day up to yesterday is on a voucher.</div>` : `
       <div class="help">${payable.length} worker${payable.length === 1 ? '' : 's'} &middot; ${nDays} day${nDays === 1 ? '' : 's'} &middot; RM${total.toFixed(2)}
         ${overdue ? `&middot; <b style="color:var(--red);">${overdue} overdue</b>` : ''}. Tap <b>Pay these</b> to fill the dates below, then check and generate the PV as usual.</div>
@@ -3677,7 +3684,7 @@
       ${probs.length ? `<div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(220,38,38,0.06);">
         <div style="font-size:12px;font-weight:700;color:var(--red);margin-bottom:4px;">Can't be paid until fixed</div>
         ${probs.map(e => e.problems.map(p => `<div style="font-size:12px;">${escapeHtml(e.name)} &middot; ${fmtD(p.d)} &middot; ${escapeHtml(p.why)}</div>`).join('')).join('')}
-        <div style="font-size:11px;color:var(--muted);margin-top:4px;">${kind === 'out' ? 'Set the worker\'s outsource rate in Worker IDs.' : 'Fix the clock record in Clock Log, or set the worker\'s daily rate in Worker IDs.'}</div>
+        <div style="font-size:11px;color:var(--muted);margin-top:4px;">${kind === 'out' ? 'Set the worker\'s outsource rate in Worker IDs.' : 'Fix the clock record in Clock Log.'}</div>
       </div>` : ''}`}`;
     box.querySelectorAll('[data-payfill]').forEach(b => b.onclick = () => fill(b.dataset.payfill, b.dataset.from, b.dataset.to));
   }
