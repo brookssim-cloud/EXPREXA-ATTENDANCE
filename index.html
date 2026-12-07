@@ -710,7 +710,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-10-13a';
+  const APP_BUILD = '2026-12-07b';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -1534,6 +1534,7 @@
     try{
       await db.collection('epx_audit').doc(uid()).set({
         action, targetType, targetId, summary,
+        by: CURRENT_ADMIN ? CURRENT_ADMIN.name : '',
         ts: new Date().toISOString()
       });
     }catch(e){ console.error('logAudit failed:', e); }
@@ -2219,6 +2220,56 @@
   }
 
   // =========================================================
+  // ADMIN ACCOUNTS
+  // =========================================================
+  // The owner signs in with the admin password set on first use and sees
+  // everything. Other admin accounts each have their own password and only
+  // the tabs the owner ticked for them. They live in their own document,
+  // not in epx_config/main, because saving Setup rewrites that one whole.
+  const ADMIN_TABS = [
+    { key:'kiosk',        label:"Today's Code" },
+    { key:'setup',        label:'Setup' },
+    { key:'workers',      label:'Worker IDs' },
+    { key:'roster',       label:'Roster' },
+    { key:'log',          label:'Clock Log' },
+    { key:'lateness',     label:'Lateness' },
+    { key:'outsource',    label:'Outsource Log' },
+    { key:'basepay',      label:'Base Pay' },
+    { key:'outsourcepay', label:'Outsource Pay' }
+  ];
+  const ADMIN_PRESETS = [
+    { name:'Supervisor', tabs:['kiosk','roster','log','lateness'] },
+    { name:'Payroll',    tabs:['log','lateness','basepay','outsourcepay'] },
+    { name:'Outsource',  tabs:['kiosk','outsource','outsourcepay'] }
+  ];
+  let CURRENT_ADMIN = null;   // { id, name, isOwner, tabs }
+  async function getAdminAccounts(){
+    if(!db) return [];
+    try{
+      const d = await db.collection('epx_config').doc('admins').get();
+      return (d.exists && Array.isArray(d.data().list)) ? d.data().list : [];
+    }catch(e){ console.error('getAdminAccounts failed:', e); return []; }
+  }
+  async function setAdminAccounts(list){
+    if(!db) return false;
+    try{ await db.collection('epx_config').doc('admins').set({ list, updatedAt: new Date().toISOString() }); return true; }
+    catch(e){ console.error('setAdminAccounts failed:', e); return false; }
+  }
+  const OWNER_ACCOUNT = cfg => ({ id:'owner', name: (cfg && cfg.ownerName) || 'Owner', isOwner:true, tabs: ADMIN_TABS.map(t => t.key).concat('access') });
+  // Who is signed in, across a reload. '1' is the value written before
+  // accounts existed and means the owner.
+  async function restoreAdmin(cfg){
+    const v = sessionStorage.getItem('epx_admin_unlocked');
+    if(v === '1') return OWNER_ACCOUNT(cfg);
+    if(v && v.startsWith('acc:')){
+      const a = (await getAdminAccounts()).find(x => x.id === v.slice(4) && !x.disabled);
+      if(a) return { id:a.id, name:a.name || 'Admin', isOwner:false, tabs:(a.tabs || []).filter(k => ADMIN_TABS.some(t => t.key === k)) };
+      sessionStorage.removeItem('epx_admin_unlocked');
+    }
+    return null;
+  }
+
+  // =========================================================
   // ADMIN VIEW
   // =========================================================
   async function renderAdmin(){
@@ -2261,14 +2312,17 @@
       return;
     }
 
-    if(sessionStorage.getItem('epx_admin_unlocked') !== '1'){
+    CURRENT_ADMIN = await restoreAdmin(cfg);
+    if(CURRENT_ADMIN) publishBuildIfNewer();
+    if(!CURRENT_ADMIN){
       root.innerHTML = `
         <div class="app">
           <div class="topbar"><div class="brand"><span class="name">EXPREXA ATTENDANCE</span><span class="tag">Admin</span></div></div>
           <div class="content" style="padding-top:40px;">
             <div class="card" style="max-width:420px;margin:0 auto;">
               <h3>Admin login</h3>
-              <div class="field"><label>Password</label><input type="password" id="al-pass" placeholder="Admin password"></div>
+              <div class="help">Owner or admin account — each has its own password.</div>
+              <div class="field"><label>Password</label><input type="password" id="al-pass" placeholder="Your admin password"></div>
               <button class="btn btn-primary" id="al-login">Log In</button>
               <div id="al-msg" style="margin-top:10px;font-size:13px;"></div>
             </div>
@@ -2280,8 +2334,11 @@
         const msg = document.getElementById('al-msg');
         btn.disabled = true; btn.textContent = 'Checking…';
         const hash = await sha256Hex(pass);
-        if(hash === cfg.adminPasswordHash){
-          sessionStorage.setItem('epx_admin_unlocked', '1');
+        const acc = hash === cfg.adminPasswordHash ? null
+          : (await getAdminAccounts()).find(a => !a.disabled && a.passHash && a.passHash === hash);
+        if(hash === cfg.adminPasswordHash || acc){
+          sessionStorage.setItem('epx_admin_unlocked', acc ? 'acc:' + acc.id : '1');
+          if(acc) logAudit('admin_login', 'admin', acc.id, (acc.name || 'Admin') + ' signed in');
           renderAdmin();
         } else {
           btn.disabled = false; btn.textContent = 'Log In';
@@ -2301,29 +2358,17 @@
             <span class="name">EXPREXA ATTENDANCE</span>
             <span class="tag">Admin</span>
           </div>
-          <div class="subline">Daily rotating QR &middot; GPS-verified attendance</div>
+          <div class="subline">${CURRENT_ADMIN.isOwner ? 'Owner' : escapeHtml(CURRENT_ADMIN.name) + ' &middot; Admin'}
+            &middot; <a href="#" id="adm-logout" style="color:inherit;text-decoration:underline;">Log out</a></div>
         </div>
         <div class="tabs-wrap"><div class="tabs">
-          <div class="tab active" data-view="kiosk">Today's Code</div>
-          <div class="tab" data-view="setup">Setup</div>
-          <div class="tab" data-view="workers">Worker IDs</div>
-          <div class="tab" data-view="roster">Roster</div>
-          <div class="tab" data-view="log">Clock Log</div>
-          <div class="tab" data-view="lateness">Lateness</div>
-          <div class="tab" data-view="outsource">Outsource Log</div>
-          <div class="tab" data-view="basepay">Base Pay</div>
-          <div class="tab" data-view="outsourcepay">Outsource Pay</div>
+          ${ADMIN_TABS.concat([{ key:'access', label:'Access' }]).filter(t => CURRENT_ADMIN.tabs.includes(t.key))
+            .map((t, i) => `<div class="tab ${i ? '' : 'active'}" data-view="${t.key}">${t.label}</div>`).join('')}
         </div></div>
         <div class="content">
-          <div class="view active" id="view-kiosk"></div>
-          <div class="view" id="view-setup"></div>
-          <div class="view" id="view-workers"></div>
-          <div class="view" id="view-roster"></div>
-          <div class="view" id="view-log"></div>
-          <div class="view" id="view-lateness"></div>
-          <div class="view" id="view-outsource"></div>
-          <div class="view" id="view-basepay"></div>
-          <div class="view" id="view-outsourcepay"></div>
+          ${ADMIN_TABS.concat([{ key:'access' }]).filter(t => CURRENT_ADMIN.tabs.includes(t.key))
+            .map((t, i) => `<div class="view ${i ? '' : 'active'}" id="view-${t.key}"></div>`).join('')}
+          ${CURRENT_ADMIN.tabs.length ? '' : '<div class="card"><div class="empty">This account has no tabs yet. Ask the owner to tick some in Access.</div></div>'}
         </div>
       </div>
     `;
@@ -2358,11 +2403,21 @@
         if(t.dataset.view === 'outsource') renderOutsourceAdmin();
         if(t.dataset.view === 'basepay') renderBasePay();
         if(t.dataset.view === 'outsourcepay') renderOutsourcePay();
+        if(t.dataset.view === 'setup') renderSetup();
+        if(t.dataset.view === 'access') renderAccess();
       };
     });
+    document.getElementById('adm-logout').onclick = (e) => {
+      e.preventDefault(); sessionStorage.removeItem('epx_admin_unlocked'); renderAdmin();
+    };
 
-    await renderKiosk();
-    renderSetup();
+    // Open on the first tab this account may see.
+    const first = document.querySelector('.tab.active');
+    if(first){
+      const v = first.dataset.view;
+      if(v === 'kiosk') await renderKiosk(); else first.onclick();
+    }
+    if(CURRENT_ADMIN.tabs.includes('setup')) renderSetup();
 
     // If this screen is left open (e.g. a dedicated tablet at the entrance),
     // silently regenerate the QR the moment the shift day rolls over — no
@@ -2372,15 +2427,148 @@
       const nowDate = shiftDateStr();
       if(nowDate !== kioskShiftDate){
         kioskShiftDate = nowDate;
-        if(document.getElementById('view-kiosk').classList.contains('active')){
+        const kv = document.getElementById('view-kiosk');
+        if(kv && kv.classList.contains('active')){
           renderKiosk();
         }
       }
     }, 60000);
   }
 
+  // ---------- Access: admin accounts (owner only) ----------
+  async function renderAccess(){
+    const el = document.getElementById('view-access'); if(!el) return;
+    if(!el || !CURRENT_ADMIN || !CURRENT_ADMIN.isOwner) return;
+    el.innerHTML = '<div class="card"><div class="empty">Loading…</div></div>';
+    const list = await getAdminAccounts();
+    const tabBoxes = (prefix, ticked) => ADMIN_TABS.map(t => `
+      <label style="display:inline-flex;align-items:center;gap:6px;margin:0 12px 8px 0;font-size:13px;cursor:pointer;">
+        <input type="checkbox" class="${prefix}" value="${t.key}" ${ticked.includes(t.key) ? 'checked' : ''} style="width:16px;height:16px;"> ${t.label}
+      </label>`).join('');
+    const presetBtns = prefix => ADMIN_PRESETS.map(p => `<button class="btn btn-sm" data-preset="${prefix}" data-tabs="${p.tabs.join(',')}" style="margin:0 6px 6px 0;">${p.name}</button>`).join('');
+    const tabNames = keys => ADMIN_TABS.filter(t => keys.includes(t.key)).map(t => t.label).join(' · ') || 'No tabs';
+    el.innerHTML = `
+      <div class="card">
+        <h3>Add an admin account</h3>
+        <div class="help">Each account has its own password and sees only the tabs you tick. The owner (you) always sees everything, including this Access tab.</div>
+        <div class="field"><label>Name</label><input type="text" id="ac-name" placeholder="e.g. Nancy"></div>
+        <div class="field"><label>Password</label><input type="text" id="ac-pass" placeholder="At least 6 characters"></div>
+        <div class="field"><label>Quick pick</label><div>${presetBtns('ac-tab')}</div></div>
+        <div class="field"><label>Tabs this account can open</label><div>${tabBoxes('ac-tab', ['log','lateness'])}</div></div>
+        <button class="btn btn-primary" id="ac-add">Add account</button>
+        <div id="ac-msg" style="margin-top:8px;font-size:13px;"></div>
+      </div>
+      <div class="card">
+        <h3>Admin accounts (${list.length})</h3>
+        ${list.length ? list.map(a => `
+          <div style="border-top:1px solid var(--line, #e5e7eb);padding:10px 0;">
+            <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap;">
+              <div><b>${escapeHtml(a.name || 'Admin')}</b>${a.disabled ? ' <span style="color:#b91c1c;font-size:12px;">(switched off)</span>' : ''}
+                <div style="font-size:12px;color:#64748b;">${escapeHtml(tabNames(a.tabs || []))}</div></div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="btn btn-sm" data-edit="${a.id}">Edit</button>
+                <button class="btn btn-sm" data-toggle="${a.id}">${a.disabled ? 'Switch on' : 'Switch off'}</button>
+                <button class="btn btn-sm" data-del="${a.id}">Remove</button>
+              </div>
+            </div>
+            <div id="ac-edit-${a.id}" style="display:none;margin-top:10px;">
+              <div class="field"><label>Name</label><input type="text" id="ac-en-${a.id}" value="${escapeHtml(a.name || '')}"></div>
+              <div class="field"><label>New password <span style="font-weight:400;color:#64748b;">— leave blank to keep</span></label><input type="text" id="ac-ep-${a.id}"></div>
+              <div class="field"><label>Quick pick</label><div>${presetBtns('ac-et-' + a.id)}</div></div>
+              <div class="field"><label>Tabs</label><div>${tabBoxes('ac-et-' + a.id, a.tabs || [])}</div></div>
+              <button class="btn btn-primary btn-sm" data-save="${a.id}">Save</button>
+            </div>
+          </div>`).join('') : '<div class="empty">No admin accounts yet.</div>'}
+      </div>
+      <div class="card">
+        <h3>Change my owner password</h3>
+        <div class="field"><label>Current password</label><input type="password" id="op-cur"></div>
+        <div class="field"><label>New password</label><input type="password" id="op-new" placeholder="At least 6 characters"></div>
+        <div class="field"><label>Confirm new password</label><input type="password" id="op-new2"></div>
+        <button class="btn btn-primary" id="op-save">Change password</button>
+        <div id="op-msg" style="margin-top:8px;font-size:13px;"></div>
+      </div>`;
+    const ticked = cls => [...el.querySelectorAll('input.' + cls + ':checked')].map(x => x.value);
+    el.querySelectorAll('[data-preset]').forEach(b => b.onclick = () => {
+      const want = b.dataset.tabs.split(',');
+      el.querySelectorAll('input.' + b.dataset.preset).forEach(x => { x.checked = want.includes(x.value); });
+    });
+    const hashInUse = async (hash, exceptId) => {
+      const cfg = await getConfig();
+      if(cfg && cfg.adminPasswordHash === hash) return true;
+      return (await getAdminAccounts()).some(a => a.id !== exceptId && a.passHash === hash);
+    };
+    document.getElementById('ac-add').onclick = async function(){
+      const msg = document.getElementById('ac-msg');
+      const name = document.getElementById('ac-name').value.trim();
+      const pass = document.getElementById('ac-pass').value;
+      const tabs = ticked('ac-tab');
+      if(!name){ msg.style.color='var(--red)'; msg.textContent='Please type a name.'; return; }
+      if(pass.length < 6){ msg.style.color='var(--red)'; msg.textContent='Password must be at least 6 characters.'; return; }
+      if(!tabs.length){ msg.style.color='var(--red)'; msg.textContent='Tick at least one tab.'; return; }
+      this.disabled = true;
+      const hash = await sha256Hex(pass);
+      if(await hashInUse(hash, null)){ this.disabled = false; msg.style.color='var(--red)'; msg.textContent='That password is already used by another account. Pick a different one.'; return; }
+      const all = await getAdminAccounts();
+      all.push({ id: uid(), name, passHash: hash, tabs, createdAt: new Date().toISOString() });
+      const ok = await setAdminAccounts(all);
+      this.disabled = false;
+      if(ok){ logAudit('admin_account_add', 'admin', name, 'Added admin account ' + name + ' (' + tabNames(tabs) + ')'); renderAccess(); }
+      else { msg.style.color='var(--red)'; msg.textContent='Could not save — try again.'; }
+    };
+    el.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => {
+      const box = document.getElementById('ac-edit-' + b.dataset.edit);
+      box.style.display = box.style.display === 'none' ? 'block' : 'none';
+    });
+    el.querySelectorAll('[data-save]').forEach(b => b.onclick = async () => {
+      const id = b.dataset.save;
+      const all = await getAdminAccounts();
+      const a = all.find(x => x.id === id); if(!a) return;
+      const name = document.getElementById('ac-en-' + id).value.trim();
+      const pass = document.getElementById('ac-ep-' + id).value;
+      const tabs = ticked('ac-et-' + id);
+      if(!name || !tabs.length){ alert('Name and at least one tab are needed.'); return; }
+      if(pass){
+        if(pass.length < 6){ alert('Password must be at least 6 characters.'); return; }
+        const hash = await sha256Hex(pass);
+        if(await hashInUse(hash, id)){ alert('That password is already used by another account.'); return; }
+        a.passHash = hash;
+      }
+      a.name = name; a.tabs = tabs;
+      if(await setAdminAccounts(all)){ logAudit('admin_account_edit', 'admin', id, 'Edited admin account ' + name + (pass ? ' (new password)' : '')); renderAccess(); }
+      else alert('Could not save — try again.');
+    });
+    el.querySelectorAll('[data-toggle]').forEach(b => b.onclick = async () => {
+      const all = await getAdminAccounts();
+      const a = all.find(x => x.id === b.dataset.toggle); if(!a) return;
+      a.disabled = !a.disabled;
+      if(await setAdminAccounts(all)){ logAudit('admin_account_toggle', 'admin', a.id, (a.disabled ? 'Switched off ' : 'Switched on ') + a.name); renderAccess(); }
+    });
+    el.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+      const all = await getAdminAccounts();
+      const a = all.find(x => x.id === b.dataset.del); if(!a) return;
+      if(!confirm('Remove the admin account "' + (a.name || 'Admin') + '"? They will not be able to sign in again.')) return;
+      if(await setAdminAccounts(all.filter(x => x.id !== a.id))){ logAudit('admin_account_remove', 'admin', a.id, 'Removed admin account ' + a.name); renderAccess(); }
+    });
+    document.getElementById('op-save').onclick = async function(){
+      const msg = document.getElementById('op-msg');
+      const cur = document.getElementById('op-cur').value, n1 = document.getElementById('op-new').value, n2 = document.getElementById('op-new2').value;
+      const cfg = await getConfig();
+      if(await sha256Hex(cur) !== cfg.adminPasswordHash){ msg.style.color='var(--red)'; msg.textContent='Current password is wrong.'; return; }
+      if(n1.length < 6){ msg.style.color='var(--red)'; msg.textContent='New password must be at least 6 characters.'; return; }
+      if(n1 !== n2){ msg.style.color='var(--red)'; msg.textContent="New passwords don't match."; return; }
+      const hash = await sha256Hex(n1);
+      if((await getAdminAccounts()).some(a => a.passHash === hash)){ msg.style.color='var(--red)'; msg.textContent='That password is used by an admin account. Pick a different one.'; return; }
+      this.disabled = true;
+      const ok = await setConfig({ ...(await getConfig()), adminPasswordHash: hash });
+      this.disabled = false;
+      if(ok){ logAudit('set_admin_password', 'config', 'admin', 'Owner password changed'); msg.style.color='var(--green)'; msg.textContent='Password changed.'; ['op-cur','op-new','op-new2'].forEach(i => document.getElementById(i).value = ''); }
+      else { msg.style.color='var(--red)'; msg.textContent='Could not save — try again.'; }
+    };
+  }
+
   async function renderKiosk(){
-    const el = document.getElementById('view-kiosk');
+    const el = document.getElementById('view-kiosk'); if(!el) return;
     const cfg = await getConfig();
     const today = shiftDateStr();
     const locs = getLocations(cfg || {});
@@ -2498,7 +2686,7 @@
   }
 
   async function renderWorkerIds(){
-    const el = document.getElementById('view-workers');
+    const el = document.getElementById('view-workers'); if(!el) return;
     el.innerHTML = `
       <div class="status-strip" id="wk-headcount" style="flex-wrap:wrap;"></div>
       <div class="card">
@@ -3057,7 +3245,7 @@
   }
 
   function renderSetup(){
-    const el = document.getElementById('view-setup');
+    const el = document.getElementById('view-setup'); if(!el) return;
     el.innerHTML = `
       <div class="card">
         <h3>PV numbering</h3>
@@ -3350,7 +3538,7 @@
   }
 
   async function renderBasePay(){
-    const el = document.getElementById('view-basepay');
+    const el = document.getElementById('view-basepay'); if(!el) return;
     const cfg = await getConfig();
     const workers = await getWorkers();
 
@@ -3729,7 +3917,7 @@
   }
 
   async function renderOutsourcePay(){
-    const el = document.getElementById('view-outsourcepay');
+    const el = document.getElementById('view-outsourcepay'); if(!el) return;
     const cfg = await getConfig();
     const workers = await getWorkers();
 
@@ -4088,7 +4276,7 @@
   // name against it, and that carries through to the payroll export.
   // ============================================================
   async function renderLateness(){
-    const el = document.getElementById('view-lateness');
+    const el = document.getElementById('view-lateness'); if(!el) return;
     const today = todayStr();
     const from = new Date(); from.setDate(from.getDate() - 6);
     const defFrom = from.getFullYear()+'-'+String(from.getMonth()+1).padStart(2,'0')+'-'+String(from.getDate()).padStart(2,'0');
@@ -4260,7 +4448,7 @@
   }
 
   async function renderOutsourceAdmin(){
-    const el = document.getElementById('view-outsource');
+    const el = document.getElementById('view-outsource'); if(!el) return;
     el.innerHTML = `
       <div class="card">
         <div class="log-controls" style="flex-wrap:wrap;gap:10px;">
@@ -4519,7 +4707,7 @@
   // ---- Roster tab ----
   let rosterMonth = null; // 'YYYY-MM', defaults to the current month
   async function renderRoster(){
-    const el = document.getElementById('view-roster');
+    const el = document.getElementById('view-roster'); if(!el) return;
     el.innerHTML = `<div class="empty">Loading roster…</div>`;
     if(!rosterMonth) rosterMonth = todayStr().slice(0,7);
     // Overrides for the month either side too, since a week can straddle a
@@ -5060,7 +5248,7 @@
   }
 
   async function renderLog(viewDate){
-    const el = document.getElementById('view-log');
+    const el = document.getElementById('view-log'); if(!el) return;
     el.innerHTML = `<div class="empty">Loading log…</div>`;
     const dateStr = viewDate || shiftDateStr();
     const log = await getLogForDate(dateStr);
@@ -5436,6 +5624,73 @@
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
   }
+
+  // ---- Everyone onto the newest build ----
+  // Phones and the kiosk tablet keep the app open for days, so an upload
+  // only reaches them on a reload. Opening the admin screen records the
+  // newest build in epx_config/version; every open copy listens to that one
+  // document and, when it is behind, reloads at a safe moment: back on
+  // screen after a real break, or after two quiet minutes with nothing in
+  // hand. Never in the middle of a clock-in: a photo picked, a button
+  // waiting on a save, or something being typed all hold it off.
+  async function publishBuildIfNewer(){
+    try{
+      const ref = db.collection('epx_config').doc('version');
+      const d = await ref.get();
+      const cur = d.exists ? String(d.data().build || '') : '';
+      if(APP_BUILD > cur) await ref.set({ build: APP_BUILD, at: new Date().toISOString() });
+    }catch(e){ console.error('Could not record the build:', e); }
+  }
+  (function watchForNewBuild(){
+    if(!db) return;
+    let target = null, lastInput = Date.now(), banner = null, hiddenAt = 0;
+    const busy = () => {
+      const a = document.activeElement;
+      if(a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && a.type !== 'file' && String(a.value || '').trim()) return true;
+      if(a && (a.tagName === 'SELECT' || a.isContentEditable)) return true;
+      if([...document.querySelectorAll('input[type=file]')].some(f => f.files && f.files.length)) return true;
+      if([...document.querySelectorAll('textarea')].some(t => t.value && t.value.trim() && t.offsetParent !== null)) return true;
+      // A save or a GPS check under way: its button is greyed out meanwhile.
+      // ("Saving…", "Checking…": a button that is never usable, such as Clock
+      // Out before Clock In, does not count.)
+      if([...document.querySelectorAll('button')].some(b => b.disabled && b.offsetParent !== null && /…|\.\.\.\s*$/.test(b.textContent))) return true;
+      return false;
+    };
+    const reloadNow = () => { if(window.__sw && window.__sw.check) window.__sw.check(); else location.reload(); };
+    const go = () => {
+      if(!target) return;
+      try{
+        const k = 'epx_reload_for', prev = JSON.parse(sessionStorage.getItem(k) || 'null');
+        if(prev && prev.b === target && Date.now() - prev.t < 600000) return;   // GitHub still serving the old file
+        sessionStorage.setItem(k, JSON.stringify({ b: target, t: Date.now() }));
+      }catch(e){}
+      reloadNow();
+    };
+    const showBanner = () => {
+      if(banner || !document.body) return;
+      banner = document.createElement('div');
+      banner.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);bottom:14px;z-index:9999;background:#14213D;color:#fff;padding:10px 12px 10px 16px;border-radius:999px;box-shadow:0 6px 24px rgba(0,0,0,.3);display:flex;align-items:center;gap:10px;font-size:13px;max-width:calc(100% - 24px);';
+      banner.innerHTML = '<span>🔄 New version ready · Versi baharu</span><button style="border:0;border-radius:999px;padding:7px 14px;background:#E8A33D;color:#fff;font-weight:700;cursor:pointer;">Update · Kemas kini</button>';
+      banner.querySelector('button').onclick = () => { try{ sessionStorage.removeItem('epx_reload_for'); }catch(e){} reloadNow(); };
+      document.body.appendChild(banner);
+    };
+    ['keydown', 'pointerdown', 'input', 'touchstart'].forEach(ev => window.addEventListener(ev, () => { lastInput = Date.now(); }, { passive: true }));
+    document.addEventListener('visibilitychange', () => {
+      if(document.visibilityState === 'hidden'){ hiddenAt = Date.now(); return; }
+      if(target && hiddenAt && Date.now() - hiddenAt > 180000 && !busy()) go();
+    });
+    setInterval(() => { if(target && Date.now() - lastInput > 120000 && !busy()) go(); }, 30000);
+    try{
+      db.collection('epx_config').doc('version').onSnapshot(snap => {
+        const v = snap.exists ? String(snap.data().build || '') : '';
+        if(v && v > APP_BUILD){
+          target = v;
+          showBanner();
+          if(document.visibilityState === 'visible' && Date.now() - lastInput > 120000 && !busy()) go();
+        }
+      }, () => {});
+    }catch(e){}
+  })();
 
 })();
 </script>
