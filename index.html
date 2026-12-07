@@ -710,7 +710,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-07b';
+  const APP_BUILD = '2026-12-07c';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -2418,6 +2418,9 @@
       if(v === 'kiosk') await renderKiosk(); else first.onclick();
     }
     if(CURRENT_ADMIN.tabs.includes('setup')) renderSetup();
+    // Red counts on Base Pay / Outsource Pay for overdue unpaid days.
+    if(CURRENT_ADMIN.tabs.includes('basepay') || CURRENT_ADMIN.tabs.includes('outsourcepay'))
+      getUnpaid().then(paintUnpaidDots).catch(() => {});
 
     // If this screen is left open (e.g. a dedicated tablet at the entrance),
     // silently regenerate the QR the moment the shift day rolls over — no
@@ -3537,12 +3540,155 @@
     };
   }
 
+
+  // =========================================================
+  // UNPAID DAYS: nothing worked goes without a voucher
+  // =========================================================
+  // Vouchers only cover the dates someone picks, so a day left outside every
+  // range is never paid and nobody notices. This lists every worked day
+  // since UNPAID_SINCE that is on no voucher yet, per worker, and says which
+  // are overdue for that worker's payment term. Generating a voucher is what
+  // marks a day paid, exactly as before.
+  //
+  // Clock entries carry selfies, so reading them is not free. Only days from
+  // the oldest still-unpaid one onward are read (kept in epx_meta/unpaid as
+  // "from"), and the result is saved there for the red counts on the tabs.
+  const UNPAID_SINCE = '2026-12-01';
+  const addDaysStr = (str, n) => { const [y,m,d] = str.split('-').map(Number); const t = new Date(y, m-1, d + n); return todayStr(t); };
+  // When a worked day is due to be paid, by the worker's payment term.
+  function payDueDate(dateStr, term){
+    if(term === 'weekly'){            // the Monday-to-Sunday week, paid by the Tuesday after
+      const [y,m,d] = dateStr.split('-').map(Number);
+      const dow = new Date(y, m-1, d).getDay();           // 0 Sunday
+      return addDaysStr(dateStr, (7 - dow) % 7 + 2);
+    }
+    if(term === 'monthly'){           // the month, paid within 7 days of its end
+      const [y,m] = dateStr.split('-').map(Number);
+      return todayStr(new Date(y, m, 7));
+    }
+    return addDaysStr(dateStr, 1);    // daily: the next day
+  }
+  async function computeUnpaid(){
+    const today = shiftDateStr(), last = addDaysStr(today, -1);
+    let prev = null;
+    try{ const d = await db.collection('epx_meta').doc('unpaid').get(); prev = d.exists ? d.data() : null; }catch(e){}
+    let from = (prev && prev.from && prev.from > UNPAID_SINCE) ? prev.from : UNPAID_SINCE;
+    const workers = await getWorkers();
+    const byId = {}; workers.forEach(w => { byId[w.id] = w; });
+    const findW = (name, id) => (id && byId[id]) || workers.find(w => w.name === name) || null;
+    const base = {}, out = {};
+    const add = (bag, w, name, row) => {
+      const id = (w && w.id) || ('name:' + name);
+      if(!bag[id]) bag[id] = { workerId: w ? w.id : null, name: (w && w.name) || name, term: (w && w.paymentTerm) || 'daily', days: [], problems: [] };
+      return bag[id];
+    };
+    let earliest = null;
+    if(from <= last){
+      const log = await getLogBetween(from, last);
+      groupEntriesByNameDate(log).forEach(g => {
+        const paid = (g.clockIn && g.clockIn.paidPv) || (g.clockOut && g.clockOut.paidPv);
+        if(paid) return;
+        const w = findW(g.name, g.workerId);
+        if(g.status === 'Complete'){
+          const rate = w && w.dailyRate != null ? Number(w.dailyRate) : null;
+          const e = add(base, w, g.name);
+          if(rate == null) e.problems.push({ d: g.date, why: 'No daily rate set' });
+          else e.days.push({ d: g.date, pay: rate });
+          if(!earliest || g.date < earliest) earliest = g.date;
+        } else {
+          add(base, w, g.name).problems.push({ d: g.date, why: g.status });
+          // A clock-in nobody ever closes should not pin the window open for
+          // ever: problems older than a month stop holding it back.
+          if(g.date >= addDaysStr(today, -31) && (!earliest || g.date < earliest)) earliest = g.date;
+        }
+      });
+    }
+    try{
+      const reqs = (await getOutsourceRequests(Infinity)).filter(r => r.status === 'approved' && !r.paidPv && r.date >= UNPAID_SINCE && r.date <= last);
+      const per = {};
+      reqs.forEach(r => { const k = (r.workerId || r.name) + '||' + r.date; (per[k] || (per[k] = { r, hours: 0 })).hours += Number(r.hours) || 0; });
+      Object.values(per).forEach(({ r, hours }) => {
+        const w = findW(r.name, r.workerId);
+        const rate = w && w.otRatePerHour != null ? Number(w.otRatePerHour) : null;
+        const e = add(out, w, r.name);
+        if(rate == null) e.problems.push({ d: r.date, why: 'No outsource rate set' });
+        else e.days.push({ d: r.date, pay: Math.round(hours * rate * 100) / 100, hours: Math.round(hours * 100) / 100 });
+      });
+    }catch(e){ console.error('Unpaid outsource check failed:', e); }
+    const tidy = bag => Object.values(bag).map(e => {
+      e.days.sort((a,b) => a.d.localeCompare(b.d)); e.problems.sort((a,b) => a.d.localeCompare(b.d));
+      e.overdue = e.days.filter(x => today > payDueDate(x.d, e.term)).length;
+      e.total = Math.round(e.days.reduce((s,x) => s + x.pay, 0) * 100) / 100;
+      return e;
+    }).filter(e => e.days.length || e.problems.length).sort((a,b) => b.overdue - a.overdue || a.name.localeCompare(b.name));
+    const res = { v: 1, date: today, since: UNPAID_SINCE, from: null, base: tidy(base), out: tidy(out), builtAt: new Date().toISOString() };
+    res.from = earliest ? (earliest < from ? from : earliest) : (addDaysStr(last, 1) > from ? addDaysStr(last, 1) : from);
+    res.overdueBase = res.base.reduce((n,e) => n + e.overdue, 0);
+    res.overdueOut = res.out.reduce((n,e) => n + e.overdue, 0);
+    try{ await db.collection('epx_meta').doc('unpaid').set(res); }catch(e){}
+    paintUnpaidDots(res);
+    return res;
+  }
+  async function getUnpaid(){
+    try{
+      const d = await db.collection('epx_meta').doc('unpaid').get();
+      const v = d.exists ? d.data() : null;
+      if(v && v.v === 1 && v.date === shiftDateStr() && v.since === UNPAID_SINCE) return v;
+    }catch(e){}
+    return computeUnpaid();
+  }
+  function paintUnpaidDots(res){
+    [['basepay', res.overdueBase], ['outsourcepay', res.overdueOut]].forEach(([k, n]) => {
+      const t = document.querySelector('.tab[data-view="' + k + '"]'); if(!t) return;
+      let dot = t.querySelector('.unpaid-dot');
+      if(!n){ if(dot) dot.remove(); return; }
+      if(!dot){ dot = document.createElement('span'); dot.className = 'unpaid-dot';
+        dot.style.cssText = 'display:inline-block;min-width:18px;height:18px;line-height:18px;margin-left:6px;padding:0 5px;border-radius:9px;background:#dc2626;color:#fff;font-size:10.5px;font-weight:700;text-align:center;';
+        t.appendChild(dot); }
+      dot.textContent = n;
+    });
+  }
+  // The card at the top of Base Pay and Outsource Pay.
+  async function drawUnpaidCard(kind, boxId, fill){
+    const box = document.getElementById(boxId); if(!box) return;
+    box.innerHTML = '<div class="empty">Checking for unpaid days…</div>';
+    const res = await computeUnpaid();
+    const list = kind === 'out' ? res.out : res.base;
+    const TERM = { daily:'Daily', weekly:'Weekly', monthly:'Monthly' };
+    const payable = list.filter(e => e.days.length);
+    const probs = list.filter(e => e.problems.length);
+    const nDays = payable.reduce((n,e) => n + e.days.length, 0), total = payable.reduce((s,e) => s + e.total, 0);
+    const overdue = kind === 'out' ? res.overdueOut : res.overdueBase;
+    const fmtD = d => { const [y,m,dd] = d.split('-'); return dd + '/' + m; };
+    box.innerHTML = `
+      <h3>${overdue ? '⚠️' : '💰'} Unpaid ${kind === 'out' ? 'outsource' : 'worked'} days since ${fmtD(UNPAID_SINCE)}</h3>
+      ${!payable.length && !probs.length ? `<div style="color:var(--green);font-weight:600;">✓ Every ${kind === 'out' ? 'approved outsource' : 'worked'} day up to yesterday is on a voucher.</div>` : `
+      <div class="help">${payable.length} worker${payable.length === 1 ? '' : 's'} &middot; ${nDays} day${nDays === 1 ? '' : 's'} &middot; RM${total.toFixed(2)}
+        ${overdue ? `&middot; <b style="color:var(--red);">${overdue} overdue</b>` : ''}. Tap <b>Pay these</b> to fill the dates below, then check and generate the PV as usual.</div>
+      ${payable.map(e => `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 0;border-top:1px solid var(--line);">
+          <div style="min-width:0;">
+            <div style="font-weight:600;">${escapeHtml(e.name)} <span style="font-size:11px;color:var(--muted);font-weight:400;">${TERM[e.term] || 'Daily'}</span>
+              ${e.overdue ? `<span style="font-size:10.5px;font-weight:700;color:#fff;background:var(--red);padding:1px 7px;border-radius:9px;">${e.overdue} overdue</span>` : `<span style="font-size:10.5px;color:var(--muted);">not due yet</span>`}</div>
+            <div style="font-size:11.5px;color:var(--muted);">${e.days.length} day${e.days.length === 1 ? '' : 's'} &middot; RM${e.total.toFixed(2)} &middot; ${e.days.map(x => fmtD(x.d)).join(', ')}</div>
+          </div>
+          ${e.workerId ? `<button class="btn btn-sm" data-payfill="${e.workerId}" data-from="${e.days[0].d}" data-to="${e.days[e.days.length-1].d}" style="width:auto;white-space:nowrap;">Pay these</button>` : ''}
+        </div>`).join('')}
+      ${probs.length ? `<div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(220,38,38,0.06);">
+        <div style="font-size:12px;font-weight:700;color:var(--red);margin-bottom:4px;">Can't be paid until fixed</div>
+        ${probs.map(e => e.problems.map(p => `<div style="font-size:12px;">${escapeHtml(e.name)} &middot; ${fmtD(p.d)} &middot; ${escapeHtml(p.why)}</div>`).join('')).join('')}
+        <div style="font-size:11px;color:var(--muted);margin-top:4px;">${kind === 'out' ? 'Set the worker\'s outsource rate in Worker IDs.' : 'Fix the clock record in Clock Log, or set the worker\'s daily rate in Worker IDs.'}</div>
+      </div>` : ''}`}`;
+    box.querySelectorAll('[data-payfill]').forEach(b => b.onclick = () => fill(b.dataset.payfill, b.dataset.from, b.dataset.to));
+  }
+
   async function renderBasePay(){
     const el = document.getElementById('view-basepay'); if(!el) return;
     const cfg = await getConfig();
     const workers = await getWorkers();
 
     el.innerHTML = `
+      <div class="card" id="rp-unpaid"></div>
       <div class="card">
         <div class="toggle-group">
           <div class="toggle-opt selected" id="rp-daily">📋 Compiled</div>
@@ -3640,6 +3786,15 @@
     }
     drawPvList();
     document.getElementById('rp-pv-search').oninput = () => drawPvList();
+    const refreshUnpaid = () => drawUnpaidCard('base', 'rp-unpaid', (wid, from, to) => {
+      weeklyBtn.click();
+      document.getElementById('rp-worker').value = wid;
+      document.getElementById('rp-week-from').value = from;
+      document.getElementById('rp-week-to').value = to;
+      document.getElementById('rp-weekly-gen').click();
+      document.getElementById('rp-weekly-panel').scrollIntoView({ behavior:'smooth', block:'start' });
+    });
+    refreshUnpaid();
 
     function findWorker(name, workerId){
       return workerId ? workers.find(x=>x.id===workerId) : workers.find(x=>x.name===name);
@@ -3750,6 +3905,7 @@
       printPv(pv);
       refreshFn();
       drawPvList();
+      refreshUnpaid();
       }finally{ _pvBusy = false; }
     }
 
@@ -3922,6 +4078,7 @@
     const workers = await getWorkers();
 
     el.innerHTML = `
+      <div class="card" id="op-unpaid"></div>
       <div class="card">
         <div class="toggle-group">
           <div class="toggle-opt selected" id="op-daily">📋 Compiled</div>
@@ -4019,6 +4176,15 @@
     }
     drawPvList();
     document.getElementById('op-pv-search').oninput = () => drawPvList();
+    const refreshUnpaid = () => drawUnpaidCard('out', 'op-unpaid', (wid, from, to) => {
+      document.getElementById('op-weekly').click();
+      document.getElementById('op-worker').value = wid;
+      document.getElementById('op-week-from').value = from;
+      document.getElementById('op-week-to').value = to;
+      document.getElementById('op-weekly-gen').click();
+      document.getElementById('op-weekly-panel').scrollIntoView({ behavior:'smooth', block:'start' });
+    });
+    refreshUnpaid();
 
     function findWorker(name, workerId){
       return workerId ? workers.find(x=>x.id===workerId) : workers.find(x=>x.name===name);
@@ -4133,6 +4299,7 @@
       await logAudit('generate_pv', 'pv', pvNumber, `Generated ${pvNumber} (Outsource) — ${label}, RM${pv.totalPay.toFixed(2)}`);
 
       alert(`${pvNumber} generated. Total RM${pv.totalPay.toFixed(2)} — requests are now locked.`);
+      setTimeout(refreshUnpaid, 0);
       printOutsourcePv(pv);
       refreshFn();
       drawPvList();
