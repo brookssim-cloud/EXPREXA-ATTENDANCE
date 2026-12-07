@@ -710,7 +710,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-07d';
+  const APP_BUILD = '2026-12-07e';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -3555,7 +3555,7 @@
   // the oldest still-unpaid one onward are read (kept in epx_meta/unpaid as
   // "from"), and the result is saved there for the red counts on the tabs.
   const UNPAID_SINCE = '2026-12-01';
-  const UNPAID_V = 2;
+  const UNPAID_V = 3;
   const addDaysStr = (str, n) => { const [y,m,d] = str.split('-').map(Number); const t = new Date(y, m-1, d + n); return todayStr(t); };
   // When a worked day is due to be paid, by the worker's payment term.
   function payDueDate(dateStr, term){
@@ -3614,7 +3614,6 @@
       reqs.forEach(r => { const k = (r.workerId || r.name) + '||' + r.date; (per[k] || (per[k] = { r, hours: 0 })).hours += Number(r.hours) || 0; });
       Object.values(per).forEach(({ r, hours }) => {
         const w = findW(r.name, r.workerId);
-        if(w && w.paymentTerm === 'monthly') return;
         const rate = w && w.otRatePerHour != null ? Number(w.otRatePerHour) : null;
         const e = add(out, w, r.name);
         if(rate == null) e.problems.push({ d: r.date, why: 'No outsource rate set' });
@@ -3668,7 +3667,7 @@
     const fmtD = d => { const [y,m,dd] = d.split('-'); return dd + '/' + m; };
     box.innerHTML = `
       <h3>${overdue ? '⚠️' : '💰'} Unpaid ${kind === 'out' ? 'outsource' : 'worked'} days since ${fmtD(UNPAID_SINCE)}</h3>
-      <div style="font-size:11px;color:var(--muted);margin:-4px 0 8px;">Monthly-paid staff are not listed — they are paid through payroll.</div>
+      ${kind === 'out' ? '' : '<div style="font-size:11px;color:var(--muted);margin:-4px 0 8px;">Monthly-paid staff are not listed — they are paid through payroll.</div>'}
       ${!payable.length && !probs.length ? `<div style="color:var(--green);font-weight:600;">✓ Every ${kind === 'out' ? 'approved outsource' : 'worked'} day up to yesterday is on a voucher.</div>` : `
       <div class="help">${payable.length} worker${payable.length === 1 ? '' : 's'} &middot; ${nDays} day${nDays === 1 ? '' : 's'} &middot; RM${total.toFixed(2)}
         ${overdue ? `&middot; <b style="color:var(--red);">${overdue} overdue</b>` : ''}. Tap <b>Pay these</b> to fill the dates below, then check and generate the PV as usual.</div>
