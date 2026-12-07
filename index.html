@@ -710,7 +710,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-07e';
+  const APP_BUILD = '2026-12-07f';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -1740,6 +1740,10 @@
       const osBack = document.getElementById('os-back');
       if(osBack) osBack.onclick = (e)=>{ e.preventDefault(); onBack(); };
       document.getElementById('os-date').value = shiftDateStr();
+      // Claims reach back at most OUTSOURCE_BACK_DAYS; anything older goes
+      // through an admin. Nothing in the future either.
+      document.getElementById('os-date').min = addDaysStr(shiftDateStr(), -OUTSOURCE_BACK_DAYS);
+      document.getElementById('os-date').max = shiftDateStr();
       renderMySubmissions(worker)
         .then(html => { const el = document.getElementById('os-mine'); if(el) el.innerHTML = html; })
         .catch(err => {
@@ -1755,6 +1759,9 @@
         const msg = document.getElementById('os-msg');
         if(!date || !start || !end){ msg.style.color='var(--red)'; msg.textContent='Date, start time, and end time are all required.'; return; }
         if(!reason){ msg.style.color='var(--red)'; msg.textContent='Please give a reason for the outsource work.'; return; }
+        if(date > shiftDateStr()){ msg.style.color='var(--red)'; msg.textContent='The date can\'t be in the future. · Tarikh tidak boleh pada masa hadapan.'; return; }
+        if(date < addDaysStr(shiftDateStr(), -OUTSOURCE_BACK_DAYS)){ msg.style.color='var(--red)';
+          msg.textContent = 'You can only claim up to ' + OUTSOURCE_BACK_DAYS + ' days back. For an older date, ask the admin. · Hanya boleh tuntut sehingga ' + OUTSOURCE_BACK_DAYS + ' hari lepas. Untuk tarikh lebih lama, sila hubungi admin.'; return; }
         const [sh,sm] = start.split(':').map(Number);
         const [eh,em] = end.split(':').map(Number);
         const startMin = sh*60+sm;
@@ -3555,6 +3562,8 @@
   // the oldest still-unpaid one onward are read (kept in epx_meta/unpaid as
   // "from"), and the result is saved there for the red counts on the tabs.
   const UNPAID_SINCE = '2026-12-01';
+  const OUTSOURCE_BACK_DAYS = 10;
+  const daysBetweenStr = (a, b) => { const p = x => { const [y,m,d] = x.split('-').map(Number); return Date.UTC(y, m-1, d); }; return Math.round((p(b) - p(a)) / 86400000); };
   const UNPAID_V = 3;
   const addDaysStr = (str, n) => { const [y,m,d] = str.split('-').map(Number); const t = new Date(y, m-1, d + n); return todayStr(t); };
   // When a worked day is due to be paid, by the worker's payment term.
@@ -4623,6 +4632,21 @@
   async function renderOutsourceAdmin(){
     const el = document.getElementById('view-outsource'); if(!el) return;
     el.innerHTML = `
+      <details class="card" id="ou-addcard">
+        <summary style="cursor:pointer;font-weight:600;">➕ Add a claim for a worker (older than ${OUTSOURCE_BACK_DAYS} days)</summary>
+        <div class="help" style="margin-top:8px;">Workers can only claim the last ${OUTSOURCE_BACK_DAYS} days themselves. For an older date, add it here. It goes in as <b>pending</b>, so it still gets the same checks and your approval below.</div>
+        <div class="row2">
+          <div class="field"><label>Worker</label><select id="oa-worker"><option value="">Pick a worker…</option></select></div>
+          <div class="field"><label>Date</label><input type="date" id="oa-date"></div>
+        </div>
+        <div class="row2">
+          <div class="field"><label>Start time</label><input type="time" id="oa-start"></div>
+          <div class="field"><label>End time</label><input type="time" id="oa-end"></div>
+        </div>
+        <div class="field"><label>Reason</label><input type="text" id="oa-reason" placeholder="What the outsource work was"></div>
+        <button class="btn btn-primary" id="oa-add">Add as pending</button>
+        <div id="oa-msg" style="margin-top:8px;font-size:13px;"></div>
+      </details>
       <div class="card">
         <div class="log-controls" style="flex-wrap:wrap;gap:10px;">
           <div class="field" style="margin:0;min-width:130px;"><label style="font-size:11px;">From date</label><input type="date" id="ou-from"></div>
@@ -4662,6 +4686,39 @@
     }
 
     let ouLoadAll = false;
+    const ouHistCache = new Map();   // workerId -> every request they ever sent
+    (async () => {
+      const ws = activeWorkers(await getWorkers()).slice().sort((a,b) => String(a.name).localeCompare(String(b.name)));
+      const sel = document.getElementById('oa-worker'); if(!sel) return;
+      sel.innerHTML += ws.map(w => `<option value="${escapeHtml(w.id)}">${escapeHtml(w.name)}</option>`).join('');
+      document.getElementById('oa-date').max = shiftDateStr();
+      document.getElementById('oa-add').onclick = async function(){
+        const m = document.getElementById('oa-msg');
+        const wid = sel.value, date = document.getElementById('oa-date').value;
+        const start = document.getElementById('oa-start').value, end = document.getElementById('oa-end').value;
+        const reason = document.getElementById('oa-reason').value.trim();
+        const w = ws.find(x => x.id === wid);
+        if(!w || !date || !start || !end || !reason){ m.style.color='var(--red)'; m.textContent='Fill in the worker, date, times and reason.'; return; }
+        if(date > shiftDateStr()){ m.style.color='var(--red)'; m.textContent='The date can\'t be in the future.'; return; }
+        const [sh,sm] = start.split(':').map(Number), [eh,em] = end.split(':').map(Number);
+        let a = sh*60+sm, z = eh*60+em;
+        if(a === z){ m.style.color='var(--red)'; m.textContent='End time must be different from start time.'; return; }
+        if(z < a) z += 24*60;
+        const hours = Math.round(((z-a)/60)*100)/100;
+        this.disabled = true;
+        const ok = await saveOutsourceRequest({ id: uid(), workerId: w.id, name: w.name, date, startTime: start, endTime: end, reason, hours,
+          status: 'pending', pay: null, submittedAt: new Date().toISOString(), reviewedAt: null, reviewedBy: null,
+          addedBy: (CURRENT_ADMIN && CURRENT_ADMIN.name) || 'admin' });
+        this.disabled = false;
+        if(ok){
+          logAudit('outsource_add_for_worker', 'outsource', w.id, 'Added a claim for ' + w.name + ' on ' + date + ' (' + hours + 'h)');
+          m.style.color='var(--green)'; m.textContent = 'Added for ' + w.name + ' — ' + date + ', ' + hours + 'h. It is in the pending list below.';
+          ['oa-date','oa-start','oa-end','oa-reason'].forEach(i => document.getElementById(i).value = '');
+          ouHistCache.delete(w.id);
+          draw();
+        } else { m.style.color='var(--red)'; m.textContent='Could not save — try again.'; }
+      };
+    })();
     async function draw(){
       const [allReqs, workers] = await Promise.all([getOutsourceRequests(ouLoadAll ? Infinity : undefined), getWorkers()]);
       const status = document.getElementById('ou-filter').value;
@@ -4739,12 +4796,16 @@
               const isDup = nDup > 1;
               return `
                 <tr${isDup ? ' style="background:rgba(214,69,69,0.06);"' : ''}>
-                  <td class="mono">${r.date}${isDup ? `<br><span style="font-size:10px;font-weight:700;color:var(--red);">⚠️ ${nDup}× this date</span>` : ''}</td>
+                  <td class="mono">${r.date}${isDup ? `<br><span style="font-size:10px;font-weight:700;color:var(--red);">⚠️ ${nDup}× this date</span>` : ''}${(() => {
+                    const sent = r.submittedAt ? shiftDateStr(new Date(r.submittedAt)) : null;
+                    const late = sent ? daysBetweenStr(r.date, sent) : 0;
+                    return late > 3 ? `<br><span style="font-size:10px;font-weight:700;color:var(--amber);">⏰ Late · sent ${late} days after</span>` : '';
+                  })()}${r.status !== 'rejected' && !r.paidPv ? `<div id="hist-${r.id}" style="font-size:10px;font-weight:700;"></div>` : ''}</td>
                   <td>${escapeHtml(r.name)}</td>
                   <td class="mono">${r.startTime}</td>
                   <td class="mono">${r.endTime}</td>
                   <td>
-                    ${escapeHtml(r.reason)}${r.reviewRemark ? `<br><span style="font-size:10.5px;color:var(--red);">💬 ${escapeHtml(r.reviewRemark)}</span>` : ''}
+                    ${escapeHtml(r.reason)}${r.addedBy ? `<br><span style="font-size:10.5px;color:var(--muted);">added by ${escapeHtml(r.addedBy)}</span>` : ''}${r.reviewRemark ? `<br><span style="font-size:10.5px;color:var(--red);">💬 ${escapeHtml(r.reviewRemark)}</span>` : ''}
                     ${r.workerId ? `<br><button class="btn btn-ghost btn-sm" data-clock="${r.id}" data-wid="${r.workerId}" data-date="${r.date}" style="padding:2px 7px;font-size:10px;margin-top:4px;">Clock times</button>` : ''}
                     <div id="clk-${r.id}" style="font-size:10.5px;margin-top:3px;"></div>
                   </td>
@@ -4775,6 +4836,27 @@
           </tbody>
         </table>
       `;
+
+      // Every other request this worker made for the same date, from the
+      // whole history and not just what is loaded here, so a claim for a day
+      // that was already paid is caught even when the paid one is old.
+      (async () => {
+        const live = filtered.filter(r => r.status !== 'rejected' && !r.paidPv && r.workerId);
+        const ids = [...new Set(live.map(r => r.workerId))].filter(id => !ouHistCache.has(id));
+        await Promise.all(ids.map(async id => {
+          try{ const sn = await db.collection('epx_outsource').where('workerId','==',id).get(); ouHistCache.set(id, sn.docs.map(d => d.data())); }
+          catch(e){ ouHistCache.set(id, []); }
+        }));
+        const loaded = new Set(allReqs.map(r => r.id));
+        live.forEach(r => {
+          const slot = document.getElementById('hist-' + r.id); if(!slot) return;
+          const others = (ouHistCache.get(r.workerId) || []).filter(o => o.id !== r.id && o.date === r.date && o.status !== 'rejected');
+          const paid = others.find(o => o.paidPv);
+          if(paid) slot.innerHTML = `<span style="color:var(--red);">⛔ Already paid on ${escapeHtml(paid.paidPv)} for this date (${escapeHtml(paid.startTime || '')}–${escapeHtml(paid.endTime || '')})</span>`;
+          else { const hidden = others.filter(o => !loaded.has(o.id));
+            if(hidden.length) slot.innerHTML = `<span style="color:var(--red);">⚠️ Also requested earlier for this date (${hidden.map(o => escapeHtml(o.status)).join(', ')})</span>`; }
+        });
+      })();
 
       list.querySelectorAll('[data-sort]').forEach(th=>{
         th.onclick = () => {
