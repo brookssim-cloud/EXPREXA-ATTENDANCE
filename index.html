@@ -707,7 +707,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-08n';
+  const APP_BUILD = '2026-12-08p';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -2692,6 +2692,59 @@
     }, 60000);
   }
 
+  // ---------- In-page dialogs and printing ----------
+  // Browsers can be told to stop a page's pop-up boxes ("prevent this page
+  // from creating additional dialogs") and block new windows; then confirm,
+  // prompt and window.open silently do nothing and Void / Print look dead.
+  // These draw their own box on the page instead, so they always work.
+  function uiDialog(message, opts){
+    opts = opts || {};
+    return new Promise(resolve => {
+      const ov = document.createElement('div');
+      ov.id = 'ui-modal';
+      ov.style.cssText = 'position:fixed;inset:0;background:rgba(20,33,61,0.6);display:flex;align-items:center;justify-content:center;z-index:10000;padding:16px;';
+      ov.innerHTML = `<div style="background:#fff;border-radius:14px;padding:18px;width:100%;max-width:440px;">
+          <div style="white-space:pre-wrap;font-size:14px;color:#14213D;line-height:1.5;">${escapeHtml(message)}</div>
+          ${opts.input ? '<input id="ui-modal-in" style="width:100%;box-sizing:border-box;margin-top:12px;padding:10px 12px;border:1px solid #DCE1EA;border-radius:10px;font-size:15px;" autocomplete="off">' : ''}
+          <div id="ui-modal-err" style="color:#C0392B;font-size:12.5px;margin-top:6px;"></div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;">
+            ${opts.note ? '' : '<button class="btn btn-sm" id="ui-modal-no" style="width:auto;">Cancel</button>'}
+            <button class="btn btn-primary" id="ui-modal-ok" style="width:auto;padding:9px 18px;">${opts.okText || 'OK'}</button>
+          </div></div>`;
+      document.body.appendChild(ov);
+      const inp = ov.querySelector('#ui-modal-in');
+      const done = v => { ov.remove(); resolve(v); };
+      ov.querySelector('#ui-modal-ok').onclick = () => {
+        if(inp){ const v = inp.value.trim(); if(!v){ ov.querySelector('#ui-modal-err').textContent = 'Please fill this in.'; return; } return done(v); }
+        done(true);
+      };
+      const no = ov.querySelector('#ui-modal-no'); if(no) no.onclick = () => done(opts.input ? null : false);
+      if(inp){ inp.focus(); inp.onkeydown = e => { if(e.key === 'Enter') ov.querySelector('#ui-modal-ok').click(); }; }
+    });
+  }
+  const uiConfirm = m => uiDialog(m, { okText: 'Yes' });
+  const uiAsk = m => uiDialog(m, { input: true, okText: 'OK' });
+  const uiNote = m => uiDialog(m, { note: true });
+  // A printable page: a new tab where allowed, otherwise shown over the app
+  // with its own Print button.
+  function openPrintable(html){
+    let win = null;
+    try{ win = window.open('', '_blank'); }catch(e){}
+    if(win && win.document){ win.document.write(html); win.document.close(); return; }
+    const ov = document.createElement('div');
+    ov.id = 'ui-modal';
+    ov.style.cssText = 'position:fixed;inset:0;background:rgba(20,33,61,0.75);z-index:10000;display:flex;flex-direction:column;padding:12px;gap:8px;';
+    ov.innerHTML = `<div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="btn btn-primary" id="pp-print" style="width:auto;padding:9px 18px;">Print / Save as PDF</button>
+        <button class="btn" id="pp-close" style="width:auto;padding:9px 18px;background:#fff;">Close</button></div>
+      <iframe id="pp-frame" style="flex:1;width:100%;border:0;border-radius:10px;background:#fff;"></iframe>`;
+    document.body.appendChild(ov);
+    const fr = ov.querySelector('#pp-frame');
+    fr.srcdoc = html;
+    ov.querySelector('#pp-print').onclick = () => { try{ fr.contentWindow.focus(); fr.contentWindow.print(); }catch(e){} };
+    ov.querySelector('#pp-close').onclick = () => ov.remove();
+  }
+
   // ---------- Cash PV tab ----------
   let _cashPvBusy = false;
   async function renderCashPv(){
@@ -2775,27 +2828,38 @@
             </tr>
             <tr style="${p.status === 'void' ? 'opacity:.55;' : ''}"><td colspan="3" style="padding:2px 5px 9px;">
               <div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px 0;">
-                <button class="btn btn-sm" data-cpv-print="${escapeHtml(p.no)}" style="${btn}">Print</button>
-                ${p.status !== 'void' && !p.signature ? `<button class="btn btn-sm" data-cpv-sign="${escapeHtml(p.no)}" style="${btn}">Sign</button>` : ''}
-                ${p.status !== 'void' ? `<button class="btn btn-sm" data-cpv-void="${escapeHtml(p.no)}" style="${btn}color:#C0392B;">Void</button>` : ''}
-                ${closed ? `<span style="margin-left:auto;font-size:11px;font-weight:700;color:#1E8E5A;background:rgba(30,142,90,.1);padding:3px 9px;border-radius:10px;">Petty cash closed ${escapeHtml(day.slice(8,10) + '/' + day.slice(5,7))}</span>` : ''}
+                ${closed ? '' : `<button class="btn btn-sm" data-cpv-print="${escapeHtml(p.no)}" style="${btn}">Print</button>`}
+                ${p.status !== 'void' && !p.signature && !closed ? `<button class="btn btn-sm" data-cpv-sign="${escapeHtml(p.no)}" style="${btn}">Sign</button>` : ''}
+                ${p.status !== 'void' && !closed ? `<button class="btn btn-sm" data-cpv-void="${escapeHtml(p.no)}" style="${btn}color:#C0392B;">Void</button>` : ''}
+                ${closed ? `<span style="font-size:11px;font-weight:700;color:#1E8E5A;background:rgba(30,142,90,.1);padding:3px 9px;border-radius:10px;">🔒 Petty cash closed ${escapeHtml(day.slice(8,10) + '/' + day.slice(5,7))}</span>` : ''}
               </div></td></tr>`; }).join('')}</tbody>
         </table>`;
-      listEl.querySelectorAll('[data-cpv-print]').forEach(b => b.onclick = () => {
-        const p = pvs.find(x => x.no === b.dataset.cpvPrint); if(p) printCashPv(p, cfg);
+      listEl.querySelectorAll('[data-cpv-print]').forEach(b => b.onclick = async () => {
+        const p = pvs.find(x => x.no === b.dataset.cpvPrint); if(!p) return;
+        if(await lockedNow(p)) return;
+        printCashPv(p, cfg);
       });
-      listEl.querySelectorAll('[data-cpv-sign]').forEach(b => b.onclick = () => {
-        const p = pvs.find(x => x.no === b.dataset.cpvSign); if(p) openCashPvSign(p, cfg, reload);
+      listEl.querySelectorAll('[data-cpv-sign]').forEach(b => b.onclick = async () => {
+        const p = pvs.find(x => x.no === b.dataset.cpvSign); if(!p) return;
+        if(await lockedNow(p)) return;
+        openCashPvSign(p, cfg, reload);
       });
+      // Locked once its petty cash day is closed: no void, no print.
+      const lockedNow = async (p) => {
+        if(!(pettyStartAt && p.issuedAt >= pettyStartAt)) return false;
+        if(await getPettyClose(p.pettyDate || myDateOf(p.issuedAt))){ uiNote(p.no + ' is locked: petty cash for its day is closed.'); await reload(); return true; }
+        return false;
+      };
       listEl.querySelectorAll('[data-cpv-void]').forEach(b => b.onclick = async () => {
         const p = pvs.find(x => x.no === b.dataset.cpvVoid); if(!p) return;
-        const why = prompt(`Void ${p.no} (RM${(Number(p.amount) || 0).toFixed(2)} to ${p.payTo})?\n\nIt stays on the list marked VOID and stops counting in the total. Reason:`);
+        if(await lockedNow(p)) return;
+        const why = await uiAsk(`Void ${p.no} (RM${(Number(p.amount) || 0).toFixed(2)} to ${p.payTo})?\n\nIt stays on the list marked VOID and stops counting in the total. Reason:`);
         if(why === null) return;
-        if(!why.trim()){ alert('Please give a reason for voiding.'); return; }
+        if(!why.trim()){ uiNote('Please give a reason for voiding.'); return; }
         const upd = Object.assign({}, p, { status:'void', voidReason: why.trim(), voidedAt: new Date().toISOString(),
           voidedBy: { id: CURRENT_ADMIN.id, name: CURRENT_ADMIN.isOwner ? 'Owner' : CURRENT_ADMIN.name } });
         if(await saveCashPv(upd)){ pettyLog('Cash PV voided', `${upd.no} · RM${(Number(upd.amount) || 0).toFixed(2)} · ${upd.voidReason}`); await pettyAfterPvVoid(upd); reload(); }
-        else alert('Could not void it. Check the connection and try again.');
+        else uiNote('Could not void it. Check the connection and try again.');
       });
     };
     async function reload(){ pvs = await getCashPvsForDay(pvDay()); await loadClosed(); draw(); }
@@ -2814,7 +2878,7 @@
       if(!description){ msg.textContent = 'Fill in what the payment is for.'; return; }
       if(_cashPvBusy) return;
       if(await getPettyClose(myToday())){ msg.textContent = 'Petty cash for today (' + myToday().split('-').reverse().join('/') + ') is closed. No more Cash PV can be issued today. The owner can reopen the day in Petty Cash.'; return; }
-      if(!confirm(`Issue a Cash PV?\n\nPay to: ${payTo}\nAmount: RM${amount.toFixed(2)}\nFor: ${description}\n\nIt can't be edited after this.`)) return;
+      if(!await uiConfirm(`Issue a Cash PV?\n\nPay to: ${payTo}\nAmount: RM${amount.toFixed(2)}\nFor: ${description}\n\nIt can't be edited after this.`)) return;
       _cashPvBusy = true; btn.disabled = true; btn.textContent = 'Issuing…'; msg.textContent = '';
       try{
         const no = await getNextCashPvNumber();
@@ -2889,9 +2953,7 @@
     const company = (cfg && cfg.companyName) ? cfg.companyName : 'EXPREXA LOGISTICS';
     const amt = (Number(pv.amount) || 0).toFixed(2);
     const isVoid = pv.status === 'void';
-    const win = window.open('', '_blank');
-    if(!win){ alert('Please allow pop-ups to print the voucher.'); return; }
-    win.document.write(`<!DOCTYPE html><html><head><title>${escapeHtml(pv.no)}</title>
+    openPrintable(`<!DOCTYPE html><html><head><title>${escapeHtml(pv.no)}</title>
       <style>
         @page{ size:A4; margin:14mm; }
         body{font-family:Arial,Helvetica,sans-serif;color:#14213D;max-width:780px;margin:0 auto;padding:20px;position:relative;}
@@ -2938,7 +3000,6 @@
       </div>
       <button class="printbtn" onclick="window.print()">Print / Save as PDF</button>
       </body></html>`);
-    win.document.close();
   }
 
   // ---------- Petty Cash tab ----------
@@ -2965,7 +3026,7 @@
       if(st) st.onclick = async () => {
         const v = Math.round(parseFloat(document.getElementById('pc-open').value) * 100) / 100;
         if(!(v >= 0)){ document.getElementById('pc-start-msg').textContent = 'Enter the opening balance.'; return; }
-        if(!confirm(`Start Petty Cash today with RM${rm(v)} in the box?`)) return;
+        if(!await uiConfirm(`Start Petty Cash today with RM${rm(v)} in the box?`)) return;
         const now = new Date().toISOString();
         try{ await db.collection('epx_config').doc('pettycash').set({ opening: v, startDate: myDateOf(now), startAt: now, setBy: me, setAt: now });
           await pettyLog('Petty cash started', 'Opening balance RM' + rm(v)); renderPettyCash(); }
@@ -3074,9 +3135,9 @@
           ${CURRENT_ADMIN.isOwner ? `<button class="btn btn-sm" id="pc-reopen" style="width:auto;margin-top:10px;">Reopen ${fmtD(today)}</button>` : ''}`;
         const ro = document.getElementById('pc-reopen');
         if(ro) ro.onclick = async () => {
-          const why = prompt('Reopen ' + fmtD(today) + '? Its closing count is cancelled and you can close it again. Reason:');
+          const why = await uiAsk('Reopen ' + fmtD(today) + '? Its closing count is cancelled and you can close it again. Reason:');
           if(why === null) return;
-          if(!why.trim()){ alert('Please give a reason.'); return; }
+          if(!why.trim()){ uiNote('Please give a reason.'); return; }
           await db.collection(PETTY_CLOSE).doc(today).set(Object.assign({}, todayClose, { status:'reopened', reopenedAt: new Date().toISOString(), reopenedBy: me, reopenReason: why.trim() }));
           await pettyLog('Day reopened', fmtD(today) + ' · ' + why.trim());
           drawAll();
@@ -3111,7 +3172,7 @@
         const counted = Math.round(parseFloat(cnt.value) * 100) / 100, df = diffOf();
         const reason = (document.getElementById('pc-reason').value || '').trim();
         if(df !== 0 && !reason){ m.textContent = 'Give a reason for the difference.'; return; }
-        if(!confirm(`Close ${fmtD(today)} with RM${rm(counted)} counted${df ? ` (${df > 0 ? 'over' : 'short'} RM${rm(Math.abs(df))})` : ''}?\n\nNo more entries can go on ${fmtD(today)} after this.`)) return;
+        if(!await uiConfirm(`Close ${fmtD(today)} with RM${rm(counted)} counted${df ? ` (${df > 0 ? 'over' : 'short'} RM${rm(Math.abs(df))})` : ''}?\n\nNo more entries can go on ${fmtD(today)} after this.`)) return;
         const b = document.getElementById('pc-close'); b.disabled = true; b.textContent = 'Closing…';
         try{
           await pettyLog('Day closed', `${fmtD(today)} · counted RM${rm(counted)}` + (df ? ` · ${df > 0 ? 'over' : 'short'} RM${rm(Math.abs(df))}: ${reason}` : ' · no difference'));
@@ -3155,6 +3216,8 @@
         }
       });
       stmt = { month, from, to: lastDay, rows, tIn, tOut, end: bal, closed: closes.find(c => c.date === from) || null };
+      const pb = document.getElementById('pc-print');
+      if(pb){ pb.style.opacity = stmt.closed ? '' : '.45'; pb.title = stmt.closed ? '' : 'Close the day first to print'; }
       const tone = { pv:'color:#2557A7;', gone:'opacity:.5;text-decoration:line-through;', open:'background:#F7F8FB;font-weight:600;', adj:'color:var(--red);', close:'background:#F1F8F4;color:var(--green);font-size:11.5px;' };
       const cell = 'padding:6px 4px;vertical-align:top;overflow-wrap:anywhere;';
       box.innerHTML = `<table style="width:100%;border-collapse:collapse;font-size:12px;table-layout:fixed;">
@@ -3178,10 +3241,10 @@
         ev.preventDefault();
         const snap = await db.collection(PETTY_COLLECTION).doc(b.dataset.pcRemove).get(); if(!snap.exists) return;
         const e = snap.data();
-        const why = prompt(`Remove ${e.ref} (RM${rm(e.amount)}, ${e.description})? It stays on the statement crossed out. Reason:`);
+        const why = await uiAsk(`Remove ${e.ref} (RM${rm(e.amount)}, ${e.description})? It stays on the statement crossed out. Reason:`);
         if(why === null) return;
-        if(!why.trim()){ alert('Please give a reason.'); return; }
-        if(await getPettyClose(e.date)){ alert('That day is already closed.'); return drawAll(); }
+        if(!why.trim()){ uiNote('Please give a reason.'); return; }
+        if(await getPettyClose(e.date)){ uiNote('That day is already closed.'); return drawAll(); }
         await savePettyEntry(Object.assign({}, e, { removed: true, removedReason: why.trim(), removedAt: new Date().toISOString(), removedBy: me }));
         await pettyLog('Entry removed', `${e.ref} · RM${rm(e.amount)} · ${e.description} · ${why.trim()}`);
         drawAll();
@@ -3189,7 +3252,13 @@
     }
 
     document.getElementById('pc-day').onchange = drawStatement;
-    document.getElementById('pc-print').onclick = () => { if(stmt) printPettyStatement(stmt, cfg); };
+    // A statement is printed only once its day is closed, so the paper copy
+    // always matches the agreed count.
+    document.getElementById('pc-print').onclick = () => {
+      if(!stmt) return;
+      if(!stmt.closed){ uiNote('Close ' + stmt.from.split('-').reverse().join('/') + ' first. A statement can be printed only after the day is closed.'); return; }
+      printPettyStatement(stmt, cfg);
+    };
     document.getElementById('pc-add').onclick = async () => {
       const btn = document.getElementById('pc-add'), msg = document.getElementById('pc-msg');
       const desc = document.getElementById('pc-desc').value.trim();
@@ -3200,7 +3269,7 @@
       if(!document.getElementById('pc-inv').value.trim()){ msg.textContent = 'Fill in the invoice / receipt no.'; return; }
       if(_pettyBusy) return;
       if(await getPettyClose(today)){ msg.textContent = 'Petty cash for today is closed. No new entries until tomorrow.'; return drawAll(); }
-      if(!confirm(`Add cash ${type === 'in' ? 'IN' : 'OUT'} of RM${rm(amount)}?\n\n${desc}${document.getElementById('pc-inv').value.trim() ? '\nInvoice / receipt: ' + document.getElementById('pc-inv').value.trim() : ''}`)) return;
+      if(!await uiConfirm(`Add cash ${type === 'in' ? 'IN' : 'OUT'} of RM${rm(amount)}?\n\n${desc}${document.getElementById('pc-inv').value.trim() ? '\nInvoice / receipt: ' + document.getElementById('pc-inv').value.trim() : ''}`)) return;
       _pettyBusy = true; btn.disabled = true; btn.textContent = 'Adding…'; msg.textContent = '';
       try{
         const ref = await getNextPettyRef();
@@ -3222,9 +3291,7 @@
     const [y, m] = st.month.split('-').map(Number);
     const title = new Date(y, m - 1, 1).toLocaleDateString('en-GB', { month:'long', year:'numeric' });
     const dmy = d => { const [yy, mm, dd] = String(d).split('-'); return dd + '/' + mm + '/' + yy; };
-    const win = window.open('', '_blank');
-    if(!win){ alert('Please allow pop-ups to print the statement.'); return; }
-    win.document.write(`<!DOCTYPE html><html><head><title>Petty Cash ${escapeHtml(dmy(st.from))}</title><style>
+    openPrintable(`<!DOCTYPE html><html><head><title>Petty Cash ${escapeHtml(dmy(st.from))}</title><style>
       @page{ size:A4; margin:12mm; }
       body{font-family:Arial,Helvetica,sans-serif;color:#14213D;max-width:800px;margin:0 auto;padding:16px;}
       .lh img{width:100%;display:block;} .lh{border-bottom:2px solid #1B2A8A;padding-bottom:6px;}
@@ -3240,13 +3307,13 @@
       <div class="lh">${CASHPV_LETTERHEAD ? `<img src="${CASHPV_LETTERHEAD}" alt="">` : `<b>${escapeHtml((cfg && cfg.companyName) || 'EXPREXA LOGISTICS')}</b>`}</div>
       <h1>PETTY CASH STATEMENT</h1><div class="sub" style="font-size:14px;color:#14213D;font-weight:700;">${escapeHtml(dmy(st.from))}</div>
       <div class="sub">${st.closed ? 'Closed &middot; cash counted RM' + rm(st.closed.counted) : 'Not closed yet'}</div>
+      <div class="sub" style="font-size:11.5px;">Printed ${escapeHtml(dmy(myToday()))}, ${escapeHtml(new Date().toLocaleTimeString('en-GB', { timeZone:'Asia/Kuala_Lumpur', hour:'numeric', minute:'2-digit', hour12:true }))}</div>
       <table><thead><tr><th>Date</th><th>Ref</th><th>Inv / receipt no.</th><th>Description</th><th class="n">Debit (out)</th><th class="n">Credit (in)</th><th class="n">Balance</th></tr></thead>
       <tbody>${st.rows.map(r => `<tr class="${r.cls}"><td>${escapeHtml(r.date)}${r.time ? ' ' + escapeHtml(r.time) : ''}</td><td>${escapeHtml(r.ref || '')}</td><td>${escapeHtml(r.inv || '')}</td><td>${escapeHtml(r.desc)}</td><td class="n">${r.out}</td><td class="n">${r.in}</td><td class="n">${r.bal == null ? '' : rm(r.bal)}</td></tr>`).join('')}</tbody>
       <tfoot><tr><td colspan="4">Total</td><td class="n">${rm(st.tOut)}</td><td class="n">${rm(st.tIn)}</td><td class="n">${rm(st.end)}</td></tr></tfoot></table>
       <div class="sign"><div>Prepared by</div><div>Checked by</div></div>
       <button class="printbtn" onclick="window.print()">Print / Save as PDF</button>
     </body></html>`);
-    win.document.close();
   }
 
   // ---------- Access: admin accounts (owner only) ----------
@@ -6731,7 +6798,7 @@
       if([...document.querySelectorAll('input[type=file]')].some(f => f.files && f.files.length)) return true;
       if([...document.querySelectorAll('textarea')].some(t => t.value && t.value.trim() && t.offsetParent !== null)) return true;
       // A Cash PV half filled in, or a receiver signing one.
-      if(document.getElementById('cpv-sign')) return true;
+      if(document.getElementById('cpv-sign') || document.getElementById('ui-modal')) return true;
       if(['pc-desc','pc-amount','pc-count'].some(id => { const x = document.getElementById(id); return x && String(x.value || '').trim(); })) return true;
       if(['cpv-payto','cpv-amount'].some(id => { const x = document.getElementById(id); return x && String(x.value || '').trim(); })) return true;
       // A save or a GPS check under way: its button is greyed out meanwhile.
