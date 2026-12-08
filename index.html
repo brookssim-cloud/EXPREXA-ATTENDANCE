@@ -451,18 +451,15 @@
   /* Fixed widths on every column, including the name — leaving one column
      unsized let it collapse to nothing and spill its text over the next one.
      The table keeps a minimum width and the wrapper scrolls instead. */
-  .late-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;}
-  .latetable{table-layout:fixed;min-width:800px;}
-  .latetable th,.latetable td{vertical-align:middle;}
-  .latetable .c-date{width:74px;white-space:nowrap;font-family:'IBM Plex Mono',monospace;}
-  .latetable .c-name{width:210px;font-weight:600;color:var(--ink);
-    white-space:normal;overflow-wrap:anywhere;line-height:1.35;}
-  .latetable .c-shift{width:104px;}
-  .latetable .c-time{width:74px;white-space:nowrap;font-family:'IBM Plex Mono',monospace;text-align:right;}
-  .latetable .c-late{width:68px;white-space:nowrap;font-family:'IBM Plex Mono',monospace;
-    text-align:right;font-weight:700;}
-  .latetable .c-status{width:168px;}
-  .latetable .c-act{width:104px;text-align:right;}
+  .late-wrap{overflow:visible;}
+  .latetable{table-layout:fixed;width:100%;}
+  .latetable th,.latetable td{vertical-align:top;padding:8px 5px;overflow-wrap:break-word;}
+  .latetable .c-date{width:15%;font-family:'IBM Plex Mono',monospace;}
+  .latetable td.c-name{font-weight:600;color:var(--ink);line-height:1.35;}
+  .latetable .c-time{width:17%;font-family:'IBM Plex Mono',monospace;font-size:11.5px;line-height:1.5;}
+  .latetable .c-late{width:19%;font-family:'IBM Plex Mono',monospace;font-weight:700;}
+  .latetable .c-act{width:68px;text-align:right;}
+  .latetable .c-act .btn{padding:5px 7px !important;font-size:11px !important;white-space:nowrap;}
   .latetable .sub{font-size:11px;color:var(--muted);font-weight:400;margin-top:2px;line-height:1.4;}
   .pill{
     display:inline-block;
@@ -710,7 +707,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-08c';
+  const APP_BUILD = '2026-12-08m';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -996,6 +993,16 @@
     await db.collection('epx_late_exception').doc(lateKey(workerId, dateStr)).delete();
   }
 
+  // Lateness re-reads the same week of clock records each time the tab is
+  // opened; keep them 5 minutes unless a clock record is written meanwhile.
+  let _logRange = {};
+  async function getLogBetweenCached(fromDate, toDate){
+    const k = fromDate + '|' + toDate, c = _logRange[k];
+    if(c && Date.now() - c.at < 300000) return c.rows;
+    const rows = await getLogBetween(fromDate, toDate);
+    _logRange[k] = { at: Date.now(), rows };
+    return rows;
+  }
   async function getLogBetween(fromDate, toDate){
     if(!db) return [];
     try{
@@ -1016,6 +1023,7 @@
     try{
       // A fix to a past day changes what is unpaid; today's clock-ins don't
       // (the check only runs up to yesterday).
+      _logRange = {};
       if(entry && entry.date && entry.date < shiftDateStr()) markUnpaidDirty();
       await db.collection('epx_log').doc(entry.id).set(entry);
       return true;
@@ -1377,10 +1385,43 @@
   async function saveWorker(w){
     if(!db) return false;
     try{
-      await db.collection('epx_workers').doc(w.id).set(w);
+      // A worker taken from the directory may lack long fields (old photos):
+      // merge, so saving it never wipes what isn't in hand.
+      if(w._slim){ const c = Object.assign({}, w); delete c._slim; await db.collection('epx_workers').doc(w.id).set(c, { merge: true }); }
+      else await db.collection('epx_workers').doc(w.id).set(w);
       invalidateWorkerCache();
+      updateWorkerDir(w);
       return true;
     }catch(e){ console.error('saveWorker failed:', e); return false; }
+  }
+  // Every worker in one document, for the clock-in page. Opening that page
+  // read each worker's own document (40 workers = 40 reads, every phone, every
+  // clock in and out); this is one read. Kept in step by saveWorker, and
+  // rebuilt from the real worker list whenever it is missing.
+  const WORKER_DIR_V = 1;
+  const slimWorker = w => { const o = {}; Object.keys(w || {}).forEach(k => { const v = w[k]; if(typeof v === 'string' && v.length > 2000) o._slim = true; else o[k] = v; }); return o; };
+  async function updateWorkerDir(w){
+    try{
+      const ref = db.collection('epx_meta').doc('workerDir');
+      await db.runTransaction(async (tx) => {
+        const d = await tx.get(ref);
+        if(!d.exists || d.data().v !== WORKER_DIR_V) return;
+        const list = (d.data().list || []).filter(x => x.id !== w.id).concat([slimWorker(w)]);
+        tx.set(ref, { v: WORKER_DIR_V, list, at: new Date().toISOString() });
+      });
+    }catch(e){
+      // Couldn't keep it in step: drop it so the next read rebuilds it.
+      try{ await db.collection('epx_meta').doc('workerDir').delete(); }catch(_){}
+    }
+  }
+  async function getWorkersForClock(){
+    try{
+      const d = await db.collection('epx_meta').doc('workerDir').get();
+      if(d.exists && d.data().v === WORKER_DIR_V && Array.isArray(d.data().list)) return d.data().list;
+    }catch(e){}
+    const all = await getWorkers();
+    try{ await db.collection('epx_meta').doc('workerDir').set({ v: WORKER_DIR_V, list: all.map(slimWorker), at: new Date().toISOString() }); }catch(e){}
+    return all;
   }
 
   // ---------- Payment Vouchers (PV) ----------
@@ -1402,13 +1443,23 @@
   }
   async function savePv(pv){
     if(!db) return false;
-    window.__unpaidStale = true;
+    window.__unpaidStale = true; _pvCache = null;
     try{ await db.collection('epx_pv').doc(pv.pvNumber).set(pv); return true; }
     catch(e){ console.error('savePv failed:', e); return false; }
   }
   // Vouchers, newest first. Bounded by default — pass a large limit (or
   // Infinity) only where the complete set genuinely matters.
   const PV_RECENT_LIMIT = 200;
+  // The voucher history for the Base Pay / Outsource Pay lists, read once and
+  // kept for 10 minutes. Searching or paging that list used to read every
+  // voucher ever made on each keystroke and click.
+  let _pvCache = null;
+  async function getPvRecordsCached(){
+    if(_pvCache && Date.now() - _pvCache.at < 600000) return _pvCache.list;
+    const list = await getPvRecords(Infinity);
+    _pvCache = { at: Date.now(), list };
+    return list;
+  }
   async function getPvRecords(limitN){
     if(!db) return [];
     const n = limitN || PV_RECENT_LIMIT;
@@ -1468,6 +1519,121 @@
       const snap = await db.collection(CASHPV_COLLECTION).orderBy('issuedAt', 'desc').limit(limitN || 300).get();
       return snap.docs.map(d => d.data());
     }catch(e){ console.error('getCashPvs failed:', e); return []; }
+  }
+
+  // ---------- Petty cash ----------
+  // A cash box kept like a bank statement. Lines come from two places:
+  // entries typed in here (epx_petty, refs PC-0001…) and every Cash PV
+  // (epx_cashpv) as cash out. Each day can be closed with the cash counted;
+  // a difference is booked on that day so the balance carries on from what
+  // was really in the box, and a closed day takes no more lines.
+  const PETTY_COLLECTION = 'epx_petty', PETTY_CLOSE = 'epx_petty_close';
+  function myDateOf(iso){
+    const p = new Intl.DateTimeFormat('en-CA', { timeZone:'Asia/Kuala_Lumpur', year:'numeric', month:'2-digit', day:'2-digit' }).formatToParts(new Date(iso));
+    return p.find(x => x.type === 'year').value + '-' + p.find(x => x.type === 'month').value + '-' + p.find(x => x.type === 'day').value;
+  }
+  const myToday = () => myDateOf(new Date().toISOString());
+  async function getPettyConfig(){
+    try{ const d = await db.collection('epx_config').doc('pettycash').get(); return d.exists ? d.data() : null; }
+    catch(e){ console.error('getPettyConfig failed:', e); return null; }
+  }
+  async function getPettyClose(date){
+    try{ const d = await db.collection(PETTY_CLOSE).doc(date).get(); const v = d.exists ? d.data() : null; return v && v.status === 'closed' ? v : null; }
+    catch(e){ return null; }
+  }
+  // The day a new line lands on: today, or tomorrow once today is closed.
+  async function pettyPostingDate(){
+    const t = myToday();
+    return (await getPettyClose(t)) ? addDaysStr(t, 1) : t;
+  }
+  async function getNextPettyRef(){
+    try{
+      const ref = db.collection('epx_meta').doc('pettyCounter');
+      const n = await db.runTransaction(async (tx) => {
+        const d = await tx.get(ref);
+        const next = (d.exists ? (d.data().value || 0) : 0) + 1;
+        tx.set(ref, { value: next });
+        return next;
+      });
+      return 'PC-' + String(n).padStart(4, '0');
+    }catch(e){ console.error('getNextPettyRef failed:', e); return null; }
+  }
+  // Petty cash activity log: who did what, newest first on screen.
+  async function pettyLog(action, detail){
+    try{
+      const at = new Date().toISOString();
+      await db.collection('epx_petty_log').doc(at.replace(/[:.]/g, '') + '_' + uid()).set({ at, action, detail: detail || '',
+        by: CURRENT_ADMIN ? (CURRENT_ADMIN.isOwner ? 'Owner' : CURRENT_ADMIN.name) : '' });
+    }catch(e){ console.error('pettyLog failed:', e); }
+  }
+  async function savePettyEntry(e){
+    try{ await db.collection(PETTY_COLLECTION).doc(e.id).set(e); return true; }
+    catch(err){ console.error('savePettyEntry failed:', err); return false; }
+  }
+  // A PV voided after its day was closed can't simply drop out of that day
+  // (the count was already agreed), so the money comes back as a cash-in
+  // line on the day that is open now.
+  async function pettyAfterPvVoid(pv){
+    try{
+      const cfgP = await getPettyConfig();
+      if(!cfgP || !pv.issuedAt || pv.issuedAt < cfgP.startAt) return;
+      const day = pv.pettyDate || myDateOf(pv.issuedAt);
+      if(!(await getPettyClose(day))) return;
+      const ref = await getNextPettyRef(); if(!ref) return;
+      // The PV keeps counting on its closed day; the reversal undoes it.
+      await saveCashPv(Object.assign({}, pv, { pettyReversedBy: ref }));
+      pettyLog('Reversal added', `${ref} · cash in RM${(Number(pv.amount) || 0).toFixed(2)} for voided ${pv.no}`);
+      await savePettyEntry({ id: uid(), ref, type:'in', amount: Number(pv.amount) || 0,
+        description: 'Reversal of ' + pv.no + ' (voided): ' + (pv.voidReason || ''),
+        date: await pettyPostingDate(), at: new Date().toISOString(), reversalOf: pv.no,
+        by: { id: CURRENT_ADMIN.id, name: CURRENT_ADMIN.isOwner ? 'Owner' : CURRENT_ADMIN.name } });
+    }catch(e){ console.error('pettyAfterPvVoid failed:', e); }
+  }
+  // Every line between two dates (inclusive), oldest first, with the
+  // closings in that range. Each line: { date, at, ref, desc, out, in, kind }.
+  async function getPettyLines(cfgP, fromDate, toDate){
+    const lines = [];
+    const [ents, pvs, closes] = await Promise.all([
+      db.collection(PETTY_COLLECTION).where('date', '>=', fromDate).where('date', '<=', toDate).get().then(s => s.docs.map(d => d.data())).catch(() => []),
+      // PVs from the start, a day either side of the range (a PV issued
+      // after closing lands on the next day), filtered by their day below.
+      db.collection(CASHPV_COLLECTION).where('issuedAt', '>=', [cfgP.startAt, new Date(addDaysStr(fromDate, -1) + 'T00:00:00+08:00').toISOString()].sort().pop())
+        .where('issuedAt', '<=', new Date(addDaysStr(toDate, 1) + 'T23:59:59+08:00').toISOString()).get().then(s => s.docs.map(d => d.data())).catch(() => []),
+      db.collection(PETTY_CLOSE).where('date', '>=', fromDate).where('date', '<=', toDate).get().then(s => s.docs.map(d => d.data())).catch(() => [])
+    ]);
+    ents.forEach(e => lines.push({ date: e.date, at: e.at, ref: e.ref, inv: e.invoiceNo || '', desc: e.description, by: e.by && e.by.name,
+      out: e.type === 'out' ? Number(e.amount) || 0 : 0, in: e.type === 'in' ? Number(e.amount) || 0 : 0,
+      kind: e.removed ? 'removed' : 'entry', id: e.reversalOf ? null : e.id, removedReason: e.removedReason }));
+    pvs.forEach(p => {
+      const d = p.pettyDate || myDateOf(p.issuedAt);
+      if(d < fromDate || d > toDate || p.issuedAt < cfgP.startAt) return;
+      const reversed = p.status === 'void' && p.pettyReversedBy;
+      lines.push({ date: d, at: p.issuedAt, ref: p.no,
+        desc: (p.description || '') + ' · ' + (p.payTo || '') + (reversed ? ' (voided later, reversed by ' + p.pettyReversedBy + ')' : ''),
+        out: Number(p.amount) || 0, in: 0, kind: p.status === 'void' && !reversed ? 'pvvoid' : 'pv' });
+    });
+    lines.sort((a, b) => a.date.localeCompare(b.date) || String(a.at).localeCompare(String(b.at)));
+    return { lines, closes: closes.filter(c => c.status === 'closed') };
+  }
+  // A line that moves money: removed entries and voided PVs don't.
+  const pettyCounts = l => l.kind === 'entry' || l.kind === 'pv';
+  // The balance at the end of the day before `date`: from the last closing
+  // before it (the counted cash), plus anything after that closing.
+  async function pettyBalanceBefore(cfgP, date){
+    if(date <= cfgP.startDate) return Number(cfgP.opening) || 0;
+    let base = Number(cfgP.opening) || 0, from = cfgP.startDate;
+    try{
+      const s = await db.collection(PETTY_CLOSE).where('date', '<', date).orderBy('date', 'desc').limit(5).get();
+      const last = s.docs.map(d => d.data()).filter(c => c.status === 'closed').sort((a,b) => b.date.localeCompare(a.date))[0];
+      if(last && last.date >= cfgP.startDate){ base = Number(last.counted) || 0; from = addDaysStr(last.date, 1); }
+    }catch(e){ console.error('pettyBalanceBefore failed:', e); }
+    const to = addDaysStr(date, -1);
+    if(from > to) return base;
+    const { lines, closes } = await getPettyLines(cfgP, from, to);
+    let bal = base;
+    lines.forEach(l => { if(pettyCounts(l)) bal += l.in - l.out; });
+    closes.forEach(c => { bal += Number(c.diff) || 0; });
+    return Math.round(bal * 100) / 100;
   }
 
   // ---------- Outsource requests ----------
@@ -1890,7 +2056,7 @@
       </div>
     `;
     const body = document.getElementById('w-body');
-    const workers = activeWorkers(await getWorkers());
+    const workers = activeWorkers(await getWorkersForClock());
     if(workers.length === 0){
       body.innerHTML = `<div class="banner banner-err"><strong>Not set up yet.</strong><br>Ask your admin to create worker IDs first.</div>`;
       return;
@@ -1960,7 +2126,7 @@
     function setClockLocation(la, lo, d, name){ lat = la; lon = lo; dist = d; locationName = name; }
     const deviceId = getDeviceId();
     // Resigned workers are not offered here — this is the access gate.
-    const workers = activeWorkers(await getWorkers());
+    const workers = activeWorkers(await getWorkersForClock());
 
     if(workers.length === 0){
       body.innerHTML = `
@@ -2310,7 +2476,8 @@
     { key:'outsource',    label:'Outsource Log' },
     { key:'basepay',      label:'Base Pay' },
     { key:'outsourcepay', label:'Outsource Pay' },
-    { key:'cashpv',       label:'Cash PV' }
+    { key:'cashpv',       label:'Cash PV' },
+    { key:'pettycash',    label:'Petty Cash' }
   ];
   const ADMIN_PRESETS = [
     { name:'Supervisor', tabs:['kiosk','roster','log','lateness'] },
@@ -2480,6 +2647,7 @@
         if(t.dataset.view === 'basepay') renderBasePay();
         if(t.dataset.view === 'outsourcepay') renderOutsourcePay();
         if(t.dataset.view === 'cashpv') renderCashPv();
+        if(t.dataset.view === 'pettycash') renderPettyCash();
         if(t.dataset.view === 'setup') renderSetup();
         if(t.dataset.view === 'access') renderAccess();
       };
@@ -2545,7 +2713,29 @@
         <div id="cpv-list" style="margin-top:12px;"><div class="empty">Loading…</div></div>
       </div>`;
 
+    // Petty cash for today closed: the form is greyed out, like Add entry.
+    if(await getPettyClose(myToday())){
+      ['cpv-payto','cpv-amount','cpv-desc','cpv-issue'].forEach(id => { const x = document.getElementById(id); if(x) x.disabled = true; });
+      document.getElementById('cpv-issue').style.opacity = '.45';
+      const m = document.getElementById('cpv-msg');
+      m.style.color = '#C0392B'; m.style.fontWeight = '600';
+      m.textContent = 'Petty cash for today (' + myToday().split('-').reverse().join('/') + ') is closed. No more Cash PV can be issued today.';
+    }
     let pvs = await getCashPvs();
+    // Which petty cash days are closed, to mark their PVs.
+    let closedDays = {}, pettyStartAt = null;
+    const loadClosed = async () => {
+      closedDays = {};
+      try{
+        const pc = await getPettyConfig(); pettyStartAt = pc ? pc.startAt : null;
+        const ds = pvs.map(p => p.pettyDate || myDateOf(p.issuedAt)).sort();
+        if(ds.length){
+          const snap = await db.collection(PETTY_CLOSE).where('date', '>=', ds[0]).where('date', '<=', ds[ds.length - 1]).get();
+          snap.docs.map(d => d.data()).filter(c => c.status === 'closed').forEach(c => { closedDays[c.date] = c; });
+        }
+      }catch(e){}
+    };
+    await loadClosed();
     const listEl = document.getElementById('cpv-list');
     const draw = () => {
       const month = document.getElementById('cpv-month').value;
@@ -2556,27 +2746,33 @@
       if(!rows.length){ listEl.innerHTML = '<div class="empty">No Cash PV for this month yet.</div>'; return; }
       listEl.innerHTML = `
         <div class="help" style="margin-bottom:8px;">${rows.length} PV${rows.length === 1 ? '' : 's'} &middot; total paid <b>RM${total.toFixed(2)}</b> (voided ones not counted)</div>
-        <div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:13px;">
-          <thead><tr style="text-align:left;color:#67708A;font-size:11px;text-transform:uppercase;">
-            <th style="padding:7px 6px;">PV No.</th><th style="padding:7px 6px;">Date</th><th style="padding:7px 6px;">Pay to</th>
-            <th style="padding:7px 6px;">Description</th><th style="padding:7px 6px;text-align:right;">Amount</th><th style="padding:7px 6px;">Status</th><th></th></tr></thead>
-          <tbody>${rows.map(p => `
-            <tr style="border-top:1px solid #EEF1F5;${p.status === 'void' ? 'opacity:.55;' : ''}">
-              <td style="padding:8px 6px;white-space:nowrap;" class="mono">${escapeHtml(p.no)}</td>
-              <td style="padding:8px 6px;white-space:nowrap;">${escapeHtml(cpvWhen(p.issuedAt))}</td>
-              <td style="padding:8px 6px;">${escapeHtml(p.payTo)}</td>
-              <td style="padding:8px 6px;max-width:260px;">${escapeHtml(p.description || '')}</td>
-              <td style="padding:8px 6px;text-align:right;font-weight:600;white-space:nowrap;${p.status === 'void' ? 'text-decoration:line-through;' : ''}">RM${(Number(p.amount) || 0).toFixed(2)}</td>
-              <td style="padding:8px 6px;white-space:nowrap;">${p.status === 'void'
-                ? '<span style="color:#C0392B;font-weight:700;">VOID</span>'
-                : p.signature ? '<span style="color:#1E8E5A;font-weight:600;">Signed</span>' : '<span style="color:#B7791F;font-weight:600;">Not signed</span>'}</td>
-              <td style="padding:8px 6px;white-space:nowrap;text-align:right;">
-                <button class="btn btn-sm" data-cpv-print="${escapeHtml(p.no)}">Print</button>
-                ${p.status !== 'void' && !p.signature ? `<button class="btn btn-sm" data-cpv-sign="${escapeHtml(p.no)}">Sign</button>` : ''}
-                ${p.status !== 'void' ? `<button class="btn btn-sm" data-cpv-void="${escapeHtml(p.no)}" style="color:#C0392B;">Void</button>` : ''}
-              </td>
-            </tr>`).join('')}</tbody>
-        </table></div>`;
+        <table style="width:100%;border-collapse:collapse;font-size:12.5px;table-layout:fixed;">
+          <colgroup><col style="width:32%"><col><col style="width:24%"></colgroup>
+          <thead><tr style="text-align:left;color:#67708A;font-size:10.5px;text-transform:uppercase;">
+            <th style="padding:7px 5px;">PV no. / date</th><th style="padding:7px 5px;">Pay to / for</th><th style="padding:7px 5px;text-align:right;">Amount</th></tr></thead>
+          <tbody>${rows.map(p => {
+            const day = p.pettyDate || myDateOf(p.issuedAt);
+            const closed = pettyStartAt && p.issuedAt >= pettyStartAt ? closedDays[day] : null;
+            const btn = 'width:auto;padding:4px 12px;font-size:12px;margin-right:6px;';
+            return `
+            <tr style="border-top:1px solid #EEF1F5;vertical-align:top;${p.status === 'void' ? 'opacity:.55;' : ''}">
+              <td style="padding:8px 5px 2px;overflow-wrap:anywhere;"><span class="mono" style="font-size:11.5px;">${escapeHtml(p.no)}</span>
+                <div style="font-size:11px;color:#67708A;">${escapeHtml(cpvWhen(p.issuedAt))}</div></td>
+              <td style="padding:8px 5px 2px;overflow-wrap:anywhere;"><b>${escapeHtml(p.payTo)}</b>
+                <div style="font-size:11.5px;color:#67708A;">${escapeHtml(p.description || '')}</div></td>
+              <td style="padding:8px 5px 2px;text-align:right;font-weight:600;${p.status === 'void' ? 'text-decoration:line-through;' : ''}">RM${(Number(p.amount) || 0).toFixed(2)}
+                <div style="font-size:11px;font-weight:600;">${p.status === 'void'
+                  ? '<span style="color:#C0392B;">VOID</span>'
+                  : p.signature ? '<span style="color:#1E8E5A;">Signed</span>' : '<span style="color:#B7791F;">Not signed</span>'}</div></td>
+            </tr>
+            <tr style="${p.status === 'void' ? 'opacity:.55;' : ''}"><td colspan="3" style="padding:2px 5px 9px;">
+              <div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px 0;">
+                <button class="btn btn-sm" data-cpv-print="${escapeHtml(p.no)}" style="${btn}">Print</button>
+                ${p.status !== 'void' && !p.signature ? `<button class="btn btn-sm" data-cpv-sign="${escapeHtml(p.no)}" style="${btn}">Sign</button>` : ''}
+                ${p.status !== 'void' ? `<button class="btn btn-sm" data-cpv-void="${escapeHtml(p.no)}" style="${btn}color:#C0392B;">Void</button>` : ''}
+                ${closed ? `<span style="margin-left:auto;font-size:11px;font-weight:700;color:#1E8E5A;background:rgba(30,142,90,.1);padding:3px 9px;border-radius:10px;">Petty cash closed ${escapeHtml(day.slice(8,10) + '/' + day.slice(5,7))}</span>` : ''}
+              </div></td></tr>`; }).join('')}</tbody>
+        </table>`;
       listEl.querySelectorAll('[data-cpv-print]').forEach(b => b.onclick = () => {
         const p = pvs.find(x => x.no === b.dataset.cpvPrint); if(p) printCashPv(p, cfg);
       });
@@ -2590,10 +2786,11 @@
         if(!why.trim()){ alert('Please give a reason for voiding.'); return; }
         const upd = Object.assign({}, p, { status:'void', voidReason: why.trim(), voidedAt: new Date().toISOString(),
           voidedBy: { id: CURRENT_ADMIN.id, name: CURRENT_ADMIN.isOwner ? 'Owner' : CURRENT_ADMIN.name } });
-        if(await saveCashPv(upd)) reload(); else alert('Could not void it. Check the connection and try again.');
+        if(await saveCashPv(upd)){ pettyLog('Cash PV voided', `${upd.no} · RM${(Number(upd.amount) || 0).toFixed(2)} · ${upd.voidReason}`); await pettyAfterPvVoid(upd); reload(); }
+        else alert('Could not void it. Check the connection and try again.');
       });
     };
-    async function reload(){ pvs = await getCashPvs(); draw(); }
+    async function reload(){ pvs = await getCashPvs(); await loadClosed(); draw(); }
     document.getElementById('cpv-month').onchange = draw;
     document.getElementById('cpv-search').oninput = draw;
     draw();
@@ -2608,6 +2805,7 @@
       if(!(amount > 0)){ msg.textContent = 'Fill in an amount above RM0.00.'; return; }
       if(!description){ msg.textContent = 'Fill in what the payment is for.'; return; }
       if(_cashPvBusy) return;
+      if(await getPettyClose(myToday())){ msg.textContent = 'Petty cash for today (' + myToday().split('-').reverse().join('/') + ') is closed. No more Cash PV can be issued today. The owner can reopen the day in Petty Cash.'; return; }
       if(!confirm(`Issue a Cash PV?\n\nPay to: ${payTo}\nAmount: RM${amount.toFixed(2)}\nFor: ${description}\n\nIt can't be edited after this.`)) return;
       _cashPvBusy = true; btn.disabled = true; btn.textContent = 'Issuing…'; msg.textContent = '';
       try{
@@ -2615,8 +2813,9 @@
         if(!no){ msg.textContent = 'Could not get a PV number. Check the connection and try again.'; return; }
         const pv = { no, payTo, amount, description, issuedAt: new Date().toISOString(),
           issuedBy: { id: CURRENT_ADMIN.id, name: CURRENT_ADMIN.isOwner ? ((cfg && cfg.ownerName) || 'Owner') : CURRENT_ADMIN.name },
-          status: 'issued', signature: null };
+          status: 'issued', signature: null, pettyDate: myToday() };
         if(!(await saveCashPv(pv))){ msg.textContent = 'Could not save the PV. Check the connection and try again.'; return; }
+        pettyLog('Cash PV issued', `${no} · RM${amount.toFixed(2)} to ${payTo} · ${description}`);
         ['cpv-payto','cpv-amount','cpv-desc'].forEach(id => document.getElementById(id).value = '');
         msg.style.color = '#1E8E5A'; msg.textContent = no + ' issued.';
         await reload();
@@ -2731,6 +2930,314 @@
       </div>
       <button class="printbtn" onclick="window.print()">Print / Save as PDF</button>
       </body></html>`);
+    win.document.close();
+  }
+
+  // ---------- Petty Cash tab ----------
+  let _pettyBusy = false;
+  async function renderPettyCash(){
+    const el = document.getElementById('view-pettycash'); if(!el) return;
+    const cfg = await getConfig();
+    const me = { id: CURRENT_ADMIN.id, name: CURRENT_ADMIN.isOwner ? ((cfg && cfg.ownerName) || 'Owner') : CURRENT_ADMIN.name };
+    const rm = n => (Number(n) || 0).toLocaleString('en-MY', { minimumFractionDigits:2, maximumFractionDigits:2 });
+    const fmtD = d => { const [y,m,dd] = d.split('-'); return dd + '/' + m; };
+    const time = iso => { try{ return new Date(iso).toLocaleTimeString('en-GB', { timeZone:'Asia/Kuala_Lumpur', hour:'numeric', minute:'2-digit', hour12:true }); }catch(e){ return ''; } };
+    let cfgP = await getPettyConfig();
+
+    if(!cfgP){
+      el.innerHTML = CURRENT_ADMIN.isOwner ? `
+        <div class="card" style="max-width:520px;">
+          <h3>Start Petty Cash</h3>
+          <div class="help">Count the cash in the box and enter it as the opening balance. Cash PVs issued from this moment on go into Petty Cash automatically.</div>
+          <div class="field"><label>Opening balance (RM)</label><input id="pc-open" type="number" inputmode="decimal" step="0.01" value="3000.00"></div>
+          <button class="btn btn-primary" id="pc-start">Start from today</button>
+          <div id="pc-start-msg" style="margin-top:10px;font-size:13px;color:var(--red);"></div>
+        </div>` : '<div class="card"><div class="empty">Petty Cash hasn\'t been started yet. The owner starts it with the opening balance.</div></div>';
+      const st = document.getElementById('pc-start');
+      if(st) st.onclick = async () => {
+        const v = Math.round(parseFloat(document.getElementById('pc-open').value) * 100) / 100;
+        if(!(v >= 0)){ document.getElementById('pc-start-msg').textContent = 'Enter the opening balance.'; return; }
+        if(!confirm(`Start Petty Cash today with RM${rm(v)} in the box?`)) return;
+        const now = new Date().toISOString();
+        try{ await db.collection('epx_config').doc('pettycash').set({ opening: v, startDate: myDateOf(now), startAt: now, setBy: me, setAt: now });
+          await pettyLog('Petty cash started', 'Opening balance RM' + rm(v)); renderPettyCash(); }
+        catch(e){ document.getElementById('pc-start-msg').textContent = 'Could not save. Check the connection and try again.'; }
+      };
+      return;
+    }
+
+    const today = myToday();
+    el.innerHTML = `
+      <div id="pc-sum" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px;"></div>
+      <div class="card">
+        <h3>Add entry</h3>
+        <div class="toggle-group" style="margin-bottom:10px;">
+          <div class="toggle-opt in selected" id="pc-in">⬇️ Cash in</div>
+          <div class="toggle-opt out" id="pc-out">⬆️ Cash out</div>
+        </div>
+        <div class="field"><label>Description</label><input id="pc-desc" placeholder="Top-up from bank, toll, parking…" autocomplete="off"></div>
+        <div class="row2">
+          <div class="field"><label>Amount (RM)</label><input id="pc-amount" type="number" inputmode="decimal" min="0.01" step="0.01" placeholder="0.00"></div>
+          <div class="field"><label>Invoice / receipt no.</label><input id="pc-inv" placeholder="INV-1234" autocomplete="off"></div>
+        </div>
+        <div class="help" id="pc-when"></div>
+        <button class="btn btn-primary" id="pc-add">Add entry</button>
+        <div id="pc-msg" style="margin-top:10px;font-size:13px;"></div>
+      </div>
+      <div class="card" id="pc-close-card"></div>
+      <div class="card">
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between;">
+          <h3 style="margin:0;">Statement</h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <input type="date" id="pc-day" value="${today}" min="${cfgP.startDate}" max="${addDaysStr(today, 1)}" style="padding:7px 9px;border:1px solid var(--line);border-radius:8px;">
+            <button class="btn btn-sm" id="pc-print" style="width:auto;">Print</button>
+          </div>
+        </div>
+        <div id="pc-statement" style="margin-top:12px;"><div class="empty">Loading…</div></div>
+      </div>
+      <div class="card">
+        <h3>Activity log</h3>
+        <div id="pc-log"><div class="empty">Loading…</div></div>
+      </div>`;
+
+    let type = 'in';
+    const setType = t => { type = t; document.getElementById('pc-in').classList.toggle('selected', t === 'in'); document.getElementById('pc-out').classList.toggle('selected', t === 'out'); };
+    document.getElementById('pc-in').onclick = () => setType('in');
+    document.getElementById('pc-out').onclick = () => setType('out');
+
+    let stmt = null;   // the month on screen, for printing
+    // Activity log, 30 at a time, newest first. `cursors` holds the time of
+    // the last line of each page shown so far, for Previous / Next.
+    const LOG_PAGE = 30; let logCursors = [];
+    async function drawLog(page){
+      const box = document.getElementById('pc-log'); if(!box) return;
+      page = page || 0;
+      let q = db.collection('epx_petty_log').orderBy('at', 'desc');
+      if(page > 0) q = db.collection('epx_petty_log').where('at', '<', logCursors[page - 1]).orderBy('at', 'desc');
+      let rows = [];
+      try{ rows = (await q.limit(LOG_PAGE + 1).get()).docs.map(d => d.data()).sort((a,b) => String(b.at).localeCompare(String(a.at))).slice(0, LOG_PAGE + 1); }catch(e){}
+      const more = rows.length > LOG_PAGE; rows = rows.slice(0, LOG_PAGE);
+      if(rows.length) logCursors[page] = rows[rows.length - 1].at;
+      if(!rows.length){ box.innerHTML = '<div class="empty">No activity yet.</div>'; return; }
+      box.innerHTML = rows.map(r => `<div style="display:flex;gap:10px;padding:7px 0;border-top:1px solid #EEF1F5;font-size:12.5px;">
+          <div style="width:96px;flex:none;color:var(--muted);font-size:11.5px;">${escapeHtml(cpvWhen(r.at))}</div>
+          <div style="min-width:0;overflow-wrap:break-word;"><b>${escapeHtml(r.action)}</b> <span style="color:var(--muted);">by ${escapeHtml(r.by || '')}</span>
+            <div style="color:#4A5568;">${escapeHtml(r.detail || '')}</div></div></div>`).join('')
+        + `<div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;">
+            <button class="btn btn-sm" id="pc-log-prev" style="width:auto;${page ? '' : 'visibility:hidden;'}">‹ Previous</button>
+            <span style="font-size:12px;color:var(--muted);">Page ${page + 1}</span>
+            <button class="btn btn-sm" id="pc-log-next" style="width:auto;${more ? '' : 'visibility:hidden;'}">Next ›</button></div>`;
+      const pv = document.getElementById('pc-log-prev'), nx = document.getElementById('pc-log-next');
+      if(pv) pv.onclick = () => drawLog(page - 1);
+      if(nx) nx.onclick = () => drawLog(page + 1);
+    }
+    async function drawAll(){
+      drawLog(0);
+      // Once today is closed nothing more goes in until tomorrow (or the
+      // owner reopens it). Today's numbers stay on show either way.
+      const postDay = today;
+      const isClosed = !!(await getPettyClose(today));
+      document.getElementById('pc-when').innerHTML = isClosed
+        ? '<span style="color:var(--red);font-weight:600;">Petty cash for today (' + today.split('-').reverse().join('/') + ') is closed. No new entries until tomorrow.</span>'
+        : 'Date and time are recorded when you add it.';
+      ['pc-desc','pc-amount','pc-inv','pc-add'].forEach(id => { const x = document.getElementById(id); if(x) x.disabled = isClosed; });
+      document.getElementById('pc-add').style.opacity = isClosed ? '.45' : '';
+      const dayOpen = await pettyBalanceBefore(cfgP, postDay);
+      const { lines: dl, closes: dc } = await getPettyLines(cfgP, postDay, postDay);
+      const inT = dl.filter(pettyCounts).reduce((s,l) => s + l.in, 0), outT = dl.filter(pettyCounts).reduce((s,l) => s + l.out, 0);
+      const nowBal = Math.round((dayOpen + inT - outT + dc.reduce((s,c) => s + (Number(c.diff) || 0), 0)) * 100) / 100;
+      document.getElementById('pc-sum').innerHTML = [
+        ['Opening balance · ' + fmtD(postDay), 'RM' + rm(dayOpen), ''],
+        ['Cash in', '+ RM' + rm(inT), 'color:var(--green);'],
+        ['Cash out', '− RM' + rm(outT), 'color:var(--red);'],
+        ['Balance now', 'RM' + rm(nowBal), '']
+      ].map(([l, v, c]) => `<div class="card" style="margin:0;padding:12px 14px;"><div style="font-size:11.5px;color:var(--muted);">${l}</div><div style="font-size:19px;font-weight:700;${c}">${v}</div></div>`).join('');
+      await drawClosing();
+      await drawStatement();
+    }
+
+    // Close the most recent day that has not been closed yet (normally today).
+    async function drawClosing(){
+      const box = document.getElementById('pc-close-card');
+      const todayClose = await getPettyClose(today);
+      if(todayClose){
+        box.innerHTML = `<h3>Daily closing · ${fmtD(today)}</h3>
+          <div style="color:var(--green);font-weight:600;">✓ Closed ${escapeHtml(time(todayClose.closedAt))} by ${escapeHtml((todayClose.closedBy && todayClose.closedBy.name) || '')}: counted RM${rm(todayClose.counted)}${todayClose.diff ? ` (${todayClose.diff > 0 ? 'over' : 'short'} RM${rm(Math.abs(todayClose.diff))}: ${escapeHtml(todayClose.reason || '')})` : ', no difference'}.</div>
+          ${CURRENT_ADMIN.isOwner ? `<button class="btn btn-sm" id="pc-reopen" style="width:auto;margin-top:10px;">Reopen ${fmtD(today)}</button>` : ''}`;
+        const ro = document.getElementById('pc-reopen');
+        if(ro) ro.onclick = async () => {
+          const why = prompt('Reopen ' + fmtD(today) + '? Its closing count is cancelled and you can close it again. Reason:');
+          if(why === null) return;
+          if(!why.trim()){ alert('Please give a reason.'); return; }
+          await db.collection(PETTY_CLOSE).doc(today).set(Object.assign({}, todayClose, { status:'reopened', reopenedAt: new Date().toISOString(), reopenedBy: me, reopenReason: why.trim() }));
+          await pettyLog('Day reopened', fmtD(today) + ' · ' + why.trim());
+          drawAll();
+        };
+        return;
+      }
+      const open = await pettyBalanceBefore(cfgP, today);
+      const { lines, closes } = await getPettyLines(cfgP, today, today);
+      const bal = Math.round((open + lines.filter(pettyCounts).reduce((s,l) => s + l.in - l.out, 0) + closes.reduce((s,c) => s + (Number(c.diff) || 0), 0)) * 100) / 100;
+      box.innerHTML = `
+        <h3>Daily closing · ${fmtD(today)}</h3>
+        <div class="help">Count the cash in the box and enter the total. Closing locks today: no more entries or Cash PVs until tomorrow.</div>
+        <div class="row2">
+          <div class="field"><label>Balance per statement</label><input value="RM${rm(bal)}" disabled></div>
+          <div class="field"><label>Cash counted (RM)</label><input id="pc-count" type="number" inputmode="decimal" step="0.01" placeholder="0.00"></div>
+        </div>
+        <div id="pc-diff" style="font-weight:700;margin:-4px 0 10px;"></div>
+        <div class="field" id="pc-reason-f" style="display:none;"><label>Reason for the difference</label><input id="pc-reason" placeholder="What happened to the cash"></div>
+        <button class="btn btn-primary" id="pc-close">Close ${fmtD(today)}</button>
+        <div id="pc-close-msg" style="margin-top:10px;font-size:13px;color:var(--red);"></div>`;
+      const cnt = document.getElementById('pc-count');
+      const diffOf = () => Math.round(((parseFloat(cnt.value) || 0) - bal) * 100) / 100;
+      cnt.oninput = () => {
+        const d = document.getElementById('pc-diff'), has = cnt.value.trim() !== '', df = diffOf();
+        d.textContent = !has ? '' : df === 0 ? '✓ Matches the statement' : (df > 0 ? 'Over by RM' : 'Short by RM') + rm(Math.abs(df));
+        d.style.color = !has ? '' : df === 0 ? 'var(--green)' : 'var(--red)';
+        document.getElementById('pc-reason-f').style.display = has && df !== 0 ? '' : 'none';
+      };
+      document.getElementById('pc-close').onclick = async () => {
+        const m = document.getElementById('pc-close-msg');
+        if(cnt.value.trim() === '' || !(parseFloat(cnt.value) >= 0)){ m.textContent = 'Enter the cash counted.'; return; }
+        const counted = Math.round(parseFloat(cnt.value) * 100) / 100, df = diffOf();
+        const reason = (document.getElementById('pc-reason').value || '').trim();
+        if(df !== 0 && !reason){ m.textContent = 'Give a reason for the difference.'; return; }
+        if(!confirm(`Close ${fmtD(today)} with RM${rm(counted)} counted${df ? ` (${df > 0 ? 'over' : 'short'} RM${rm(Math.abs(df))})` : ''}?\n\nNo more entries can go on ${fmtD(today)} after this.`)) return;
+        const b = document.getElementById('pc-close'); b.disabled = true; b.textContent = 'Closing…';
+        try{
+          await pettyLog('Day closed', `${fmtD(today)} · counted RM${rm(counted)}` + (df ? ` · ${df > 0 ? 'over' : 'short'} RM${rm(Math.abs(df))}: ${reason}` : ' · no difference'));
+          await db.collection(PETTY_CLOSE).doc(today).set({ date: today, status:'closed', statement: bal, counted, diff: df, reason: df ? reason : '',
+            closedAt: new Date().toISOString(), closedBy: me });
+          cnt.value = '';
+          drawAll();
+        }catch(e){ b.disabled = false; b.textContent = 'Close ' + fmtD(today); m.textContent = 'Could not save. Check the connection and try again.'; }
+      };
+    }
+
+    async function drawStatement(){
+      const box = document.getElementById('pc-statement');
+      // One day's statement: brought forward, that day's lines, its closing.
+      let from = document.getElementById('pc-day').value || today;
+      if(from < cfgP.startDate) from = cfgP.startDate;
+      const lastDay = from;
+      const month = from.slice(0,7);
+      if(from > addDaysStr(today, 1)){ box.innerHTML = '<div class="empty">Nothing for this date.</div>'; stmt = null; return; }
+      const open = await pettyBalanceBefore(cfgP, from);
+      const { lines, closes } = await getPettyLines(cfgP, from, lastDay);
+      const byDay = {};
+      lines.forEach(l => (byDay[l.date] = byDay[l.date] || { lines: [] }).lines.push(l));
+      closes.forEach(c => (byDay[c.date] = byDay[c.date] || { lines: [] }).close = c);
+      let bal = open, tIn = 0, tOut = 0;
+      const rows = [];
+      rows.push({ cls:'open', date: fmtD(from), ref:'', desc: from === cfgP.startDate ? 'Opening balance (Petty Cash started)' : 'Balance brought forward', out:'', in:'', bal });
+      Object.keys(byDay).sort().forEach(d => {
+        byDay[d].lines.forEach(l => {
+          const counts = pettyCounts(l);
+          if(counts){ bal += l.in - l.out; tIn += l.in; tOut += l.out; }
+          rows.push({ cls: counts ? (l.kind === 'pv' ? 'pv' : '') : 'gone', date: fmtD(d), time: time(l.at), ref: l.ref, inv: l.inv || '',
+            desc: l.desc + (l.kind === 'pvvoid' ? ' (PV voided)' : l.kind === 'removed' ? ' (removed: ' + (l.removedReason || '') + ')' : ''),
+            out: l.out ? rm(l.out) : '', in: l.in ? rm(l.in) : '', bal: counts ? bal : null, id: l.kind === 'entry' && d === today && !byDay[d].close ? l.id : null });
+        });
+        const c = byDay[d].close;
+        if(c){
+          if(c.diff){ bal += c.diff; if(c.diff > 0) tIn += c.diff; else tOut += -c.diff;
+            rows.push({ cls:'adj', date: fmtD(d), ref:'', desc: 'Closing difference: ' + (c.reason || ''), out: c.diff < 0 ? rm(-c.diff) : '', in: c.diff > 0 ? rm(c.diff) : '', bal }); }
+          rows.push({ cls:'close', date: fmtD(d), ref:'', desc: 'Closed · counted RM' + rm(c.counted) + ' by ' + ((c.closedBy && c.closedBy.name) || ''), out:'', in:'', bal: null });
+        }
+      });
+      stmt = { month, from, to: lastDay, rows, tIn, tOut, end: bal, closed: closes.find(c => c.date === from) || null };
+      const tone = { pv:'color:#2557A7;', gone:'opacity:.5;text-decoration:line-through;', open:'background:#F7F8FB;font-weight:600;', adj:'color:var(--red);', close:'background:#F1F8F4;color:var(--green);font-size:11.5px;' };
+      const cell = 'padding:6px 4px;vertical-align:top;overflow-wrap:anywhere;';
+      box.innerHTML = `<table style="width:100%;border-collapse:collapse;font-size:12px;table-layout:fixed;">
+        <colgroup><col style="width:13%"><col style="width:19%"><col><col style="width:13%"><col style="width:13%"><col style="width:14%"></colgroup>
+        <thead><tr style="text-align:left;color:#67708A;font-size:10.5px;text-transform:uppercase;">
+          <th style="${cell}">Date</th><th style="${cell}">Ref / Inv no.</th><th style="${cell}">Description</th>
+          <th style="${cell}text-align:right;">Debit (out)</th><th style="${cell}text-align:right;">Credit (in)</th><th style="${cell}text-align:right;">Balance</th></tr></thead>
+        <tbody>${rows.map(r => `<tr style="border-top:1px solid #EEF1F5;${tone[r.cls] || ''}">
+          <td style="${cell}">${escapeHtml(r.date)}${r.time ? `<div style="font-size:10.5px;opacity:.75;">${escapeHtml(r.time)}</div>` : ''}</td>
+          <td style="${cell}"><span class="mono" style="font-size:11px;">${escapeHtml(r.ref || '')}</span>${r.inv ? `<div style="font-size:10.5px;opacity:.8;">Inv: ${escapeHtml(r.inv)}</div>` : ''}</td>
+          <td style="${cell}">${escapeHtml(r.desc)}${r.id ? `<div><a href="#" data-pc-remove="${escapeHtml(r.id)}" style="font-size:11px;color:var(--red);">Remove</a></div>` : ''}</td>
+          <td style="${cell}text-align:right;">${r.out}</td>
+          <td style="${cell}text-align:right;">${r.in}</td>
+          <td style="${cell}text-align:right;font-weight:600;">${r.bal == null ? '' : rm(r.bal)}</td>
+        </tr>`).join('')}
+        <tr style="border-top:2px solid #14213D;font-weight:700;"><td colspan="3" style="${cell}">Total</td>
+          <td style="${cell}text-align:right;">${rm(tOut)}</td><td style="${cell}text-align:right;">${rm(tIn)}</td><td style="${cell}text-align:right;">${rm(bal)}</td></tr>
+        </tbody></table>
+        <div class="help" style="margin-top:6px;">Blue lines come from Cash PV. An entry can be removed only on the day it was added, before closing.</div>`;
+      box.querySelectorAll('[data-pc-remove]').forEach(b => b.onclick = async (ev) => {
+        ev.preventDefault();
+        const snap = await db.collection(PETTY_COLLECTION).doc(b.dataset.pcRemove).get(); if(!snap.exists) return;
+        const e = snap.data();
+        const why = prompt(`Remove ${e.ref} (RM${rm(e.amount)}, ${e.description})? It stays on the statement crossed out. Reason:`);
+        if(why === null) return;
+        if(!why.trim()){ alert('Please give a reason.'); return; }
+        if(await getPettyClose(e.date)){ alert('That day is already closed.'); return drawAll(); }
+        await savePettyEntry(Object.assign({}, e, { removed: true, removedReason: why.trim(), removedAt: new Date().toISOString(), removedBy: me }));
+        await pettyLog('Entry removed', `${e.ref} · RM${rm(e.amount)} · ${e.description} · ${why.trim()}`);
+        drawAll();
+      });
+    }
+
+    document.getElementById('pc-day').onchange = drawStatement;
+    document.getElementById('pc-print').onclick = () => { if(stmt) printPettyStatement(stmt, cfg); };
+    document.getElementById('pc-add').onclick = async () => {
+      const btn = document.getElementById('pc-add'), msg = document.getElementById('pc-msg');
+      const desc = document.getElementById('pc-desc').value.trim();
+      const amount = Math.round(parseFloat(document.getElementById('pc-amount').value) * 100) / 100;
+      msg.style.color = 'var(--red)';
+      if(!desc){ msg.textContent = 'Fill in a description.'; return; }
+      if(!(amount > 0)){ msg.textContent = 'Fill in an amount above RM0.00.'; return; }
+      if(!document.getElementById('pc-inv').value.trim()){ msg.textContent = 'Fill in the invoice / receipt no.'; return; }
+      if(_pettyBusy) return;
+      if(await getPettyClose(today)){ msg.textContent = 'Petty cash for today is closed. No new entries until tomorrow.'; return drawAll(); }
+      if(!confirm(`Add cash ${type === 'in' ? 'IN' : 'OUT'} of RM${rm(amount)}?\n\n${desc}${document.getElementById('pc-inv').value.trim() ? '\nInvoice / receipt: ' + document.getElementById('pc-inv').value.trim() : ''}`)) return;
+      _pettyBusy = true; btn.disabled = true; btn.textContent = 'Adding…'; msg.textContent = '';
+      try{
+        const ref = await getNextPettyRef();
+        if(!ref){ msg.textContent = 'Could not get a reference number. Check the connection and try again.'; return; }
+        const inv = document.getElementById('pc-inv').value.trim();
+        const e = { id: uid(), ref, type, amount, description: desc, invoiceNo: inv, date: today, at: new Date().toISOString(), by: me };
+        if(!(await savePettyEntry(e))){ msg.textContent = 'Could not save. Check the connection and try again.'; return; }
+        await pettyLog(type === 'in' ? 'Cash in added' : 'Cash out added', `${ref} · RM${rm(amount)} · ${desc} · Inv ${inv}`);
+        document.getElementById('pc-desc').value = ''; document.getElementById('pc-amount').value = ''; document.getElementById('pc-inv').value = '';
+        msg.style.color = 'var(--green)'; msg.textContent = ref + ' added.';
+        await drawAll();
+      }finally{ _pettyBusy = false; btn.disabled = false; btn.textContent = 'Add entry'; }
+    };
+    drawAll();
+  }
+
+  function printPettyStatement(st, cfg){
+    const rm = n => (Number(n) || 0).toLocaleString('en-MY', { minimumFractionDigits:2, maximumFractionDigits:2 });
+    const [y, m] = st.month.split('-').map(Number);
+    const title = new Date(y, m - 1, 1).toLocaleDateString('en-GB', { month:'long', year:'numeric' });
+    const dmy = d => { const [yy, mm, dd] = String(d).split('-'); return dd + '/' + mm + '/' + yy; };
+    const win = window.open('', '_blank');
+    if(!win){ alert('Please allow pop-ups to print the statement.'); return; }
+    win.document.write(`<!DOCTYPE html><html><head><title>Petty Cash ${escapeHtml(dmy(st.from))}</title><style>
+      @page{ size:A4; margin:12mm; }
+      body{font-family:Arial,Helvetica,sans-serif;color:#14213D;max-width:800px;margin:0 auto;padding:16px;}
+      .lh img{width:100%;display:block;} .lh{border-bottom:2px solid #1B2A8A;padding-bottom:6px;}
+      h1{text-align:center;font-size:17px;letter-spacing:1.5px;margin:18px 0 4px;} .sub{text-align:center;font-size:12.5px;color:#67708A;margin-bottom:14px;}
+      table{width:100%;border-collapse:collapse;font-size:11.5px;} th,td{border-bottom:1px solid #DCE1EA;padding:6px 5px;text-align:left;vertical-align:top;}
+      th{background:#F1F3F8;font-size:10px;text-transform:uppercase;} .n{text-align:right;white-space:nowrap;}
+      tr.gone td{color:#9AA3B5;text-decoration:line-through;} tr.open td{font-weight:700;background:#F7F8FB;} tr.close td{color:#1E8E5A;font-size:10.5px;} tr.adj td{color:#C0392B;}
+      tfoot td{font-weight:700;border-top:2px solid #14213D;}
+      .sign{display:flex;justify-content:space-between;margin-top:50px;gap:40px;} .sign div{width:40%;border-top:1px solid #14213D;padding-top:6px;font-size:11.5px;}
+      .printbtn{margin-top:24px;padding:10px 22px;background:#14213D;color:#fff;border:none;border-radius:8px;font-size:14px;cursor:pointer;}
+      @media print{ .printbtn{display:none;} body{padding:0;} }
+    </style></head><body>
+      <div class="lh">${CASHPV_LETTERHEAD ? `<img src="${CASHPV_LETTERHEAD}" alt="">` : `<b>${escapeHtml((cfg && cfg.companyName) || 'EXPREXA LOGISTICS')}</b>`}</div>
+      <h1>PETTY CASH STATEMENT</h1><div class="sub" style="font-size:14px;color:#14213D;font-weight:700;">${escapeHtml(dmy(st.from))}</div>
+      <div class="sub">${st.closed ? 'Closed &middot; cash counted RM' + rm(st.closed.counted) : 'Not closed yet'}</div>
+      <table><thead><tr><th>Date</th><th>Ref</th><th>Inv / receipt no.</th><th>Description</th><th class="n">Debit (out)</th><th class="n">Credit (in)</th><th class="n">Balance</th></tr></thead>
+      <tbody>${st.rows.map(r => `<tr class="${r.cls}"><td>${escapeHtml(r.date)}${r.time ? ' ' + escapeHtml(r.time) : ''}</td><td>${escapeHtml(r.ref || '')}</td><td>${escapeHtml(r.inv || '')}</td><td>${escapeHtml(r.desc)}</td><td class="n">${r.out}</td><td class="n">${r.in}</td><td class="n">${r.bal == null ? '' : rm(r.bal)}</td></tr>`).join('')}</tbody>
+      <tfoot><tr><td colspan="4">Total</td><td class="n">${rm(st.tOut)}</td><td class="n">${rm(st.tIn)}</td><td class="n">${rm(st.end)}</td></tr></tfoot></table>
+      <div class="sign"><div>Prepared by</div><div>Checked by</div></div>
+      <button class="printbtn" onclick="window.print()">Print / Save as PDF</button>
+    </body></html>`);
     win.document.close();
   }
 
@@ -4080,7 +4587,7 @@
       // with no way to reach them.
       const PV_PAGE = 50;
       const query = document.getElementById('rp-pv-search').value.trim().toLowerCase();
-      let pvs = (await getPvRecords(Infinity)).filter(pv => pv.type !== 'outsource');
+      let pvs = (await getPvRecordsCached()).filter(pv => pv.type !== 'outsource');
       if(query) pvs = pvs.filter(pv => pv.rows.some(r => r.name.toLowerCase().includes(query)));
       const box = document.getElementById('rp-pv-list');
       if(pvs.length === 0){ box.innerHTML = `<div class="empty">${query ? 'No vouchers match that name.' : 'No base pay vouchers generated yet.'}</div>`; return; }
@@ -4470,7 +4977,7 @@
       // with no way to reach them.
       const PV_PAGE = 50;
       const query = document.getElementById('op-pv-search').value.trim().toLowerCase();
-      let pvs = (await getPvRecords(Infinity)).filter(pv => pv.type === 'outsource');
+      let pvs = (await getPvRecordsCached()).filter(pv => pv.type === 'outsource');
       if(query) pvs = pvs.filter(pv => pv.rows.some(r => r.name.toLowerCase().includes(query)));
       const box = document.getElementById('op-pv-list');
       if(pvs.length === 0){ box.innerHTML = `<div class="empty">${query ? 'No vouchers match that name.' : 'No outsource pay vouchers generated yet.'}</div>`; return; }
@@ -4813,7 +5320,7 @@
       let entries = [], cfg = {}, shifts = [], allW = [], ovByMonth = {};
       try{
         [entries, shifts, cfg, allW, exceptions] = await Promise.all([
-          getLogBetween(fromD, toD), getRosterShifts(), getRosterConfig(), getWorkers(), getLateExceptions()
+          getLogBetweenCached(fromD, toD), getRosterShifts(), getRosterConfig(), getWorkers(), getLateExceptions()
         ]);
         const months = [...new Set(entries.map(e=>String(e.date||'').slice(0,7)).filter(Boolean))];
         const loaded = await Promise.all(months.map(m=>getRosterOverrides(m)));
@@ -4873,23 +5380,20 @@
       list.innerHTML = `
         <div class="late-wrap"><table class="logtable latetable">
           <thead><tr>
-            <th class="c-date">Date</th><th class="c-name">Name</th><th class="c-shift">Shift</th>
-            <th class="c-time">Start</th><th class="c-time">Clocked in</th>
-            <th class="c-late">Late</th><th class="c-status">Status</th><th class="c-act"></th>
+            <th class="c-date">Date</th><th class="c-name">Name</th>
+            <th class="c-time">Start / in</th><th class="c-late">Late</th><th class="c-act"></th>
           </tr></thead>
           <tbody>
             ${shown.map(r=>`
               <tr>
                 <td class="c-date">${escapeHtml(shortDay(r.date))}</td>
-                <td class="c-name">${escapeHtml(r.name)}</td>
-                <td class="c-shift">${escapeHtml(r.shiftName)}</td>
-                <td class="c-time">${escapeHtml(r.start)}</td>
-                <td class="c-time">${escapeHtml(r.inTime)}</td>
-                <td class="c-late" style="color:${r.ex ? 'var(--muted)' : 'var(--red)'};">${escapeHtml(fmtLate(r.late))}</td>
-                <td class="c-status">${r.ex
-                  ? `<span style="color:#1F9D6B;font-weight:700;">Excused</span>
-                     <div class="sub">${escapeHtml(r.ex.reason||'')}<br>${escapeHtml(r.ex.by||'')} &middot; ${escapeHtml(String(r.ex.at||'').slice(0,10))}</div>`
-                  : `<span style="color:var(--red);font-weight:700;">Late</span>`}</td>
+                <td class="c-name">${escapeHtml(r.name)}<div class="sub">${escapeHtml(r.shiftName)}</div></td>
+                <td class="c-time">${escapeHtml(r.start)}<br><span style="color:var(--ink);font-weight:600;">${escapeHtml(r.inTime)}</span></td>
+                <td class="c-late"><span style="color:${r.ex ? 'var(--muted)' : 'var(--red)'};">${escapeHtml(fmtLate(r.late))}</span>
+                  ${r.ex
+                  ? `<div style="color:#1F9D6B;font-weight:700;font-family:Inter,sans-serif;font-size:12px;">Excused</div>
+                     <div class="sub" style="font-family:Inter,sans-serif;">${escapeHtml(r.ex.reason||'')}<br>${escapeHtml(r.ex.by||'')} &middot; ${escapeHtml(String(r.ex.at||'').slice(0,10))}</div>`
+                  : ''}</td>
                 <td class="c-act">${r.workerId
                   ? (r.ex
                     ? `<button class="btn btn-ghost" style="padding:5px 12px;font-size:12px;" data-unexcuse="${r.workerId}|${r.date}">Undo</button>`
@@ -6220,6 +6724,7 @@
       if([...document.querySelectorAll('textarea')].some(t => t.value && t.value.trim() && t.offsetParent !== null)) return true;
       // A Cash PV half filled in, or a receiver signing one.
       if(document.getElementById('cpv-sign')) return true;
+      if(['pc-desc','pc-amount','pc-count'].some(id => { const x = document.getElementById(id); return x && String(x.value || '').trim(); })) return true;
       if(['cpv-payto','cpv-amount'].some(id => { const x = document.getElementById(id); return x && String(x.value || '').trim(); })) return true;
       // A save or a GPS check under way: its button is greyed out meanwhile.
       // ("Saving…", "Checking…": a button that is never usable, such as Clock
