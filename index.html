@@ -710,7 +710,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-08b';
+  const APP_BUILD = '2026-12-08c';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -1014,7 +1014,9 @@
   async function appendLog(entry){
     if(!db) return false;
     try{
-      window.__unpaidStale = true;
+      // A fix to a past day changes what is unpaid; today's clock-ins don't
+      // (the check only runs up to yesterday).
+      if(entry && entry.date && entry.date < shiftDateStr()) markUnpaidDirty();
       await db.collection('epx_log').doc(entry.id).set(entry);
       return true;
     }catch(e){ console.error('appendLog failed:', e); return false; }
@@ -1547,7 +1549,7 @@
   }
   async function saveOutsourceRequest(req){
     if(!db) return false;
-    window.__unpaidStale = true;
+    if(req && req.date && req.date < shiftDateStr()) markUnpaidDirty();
     try{ await db.collection('epx_outsource').doc(req.id).set(req); return true; }
     catch(e){ console.error('saveOutsourceRequest failed:', e); return false; }
   }
@@ -3935,13 +3937,29 @@
     _unpaidMem = { at: Date.now(), res };
     return res;
   }
+  // Something changed a past day (a clock fix, an outsource approval, a
+  // voucher): flag the saved summary so the next look rebuilds it, on this
+  // screen and on every other admin's.
+  function markUnpaidDirty(){
+    window.__unpaidStale = true;
+    try{ db.collection('epx_meta').doc('unpaid').set({ dirty: true }, { merge: true }).catch(() => {}); }catch(e){}
+  }
+  // The saved summary (one read) while it is today's and nothing has
+  // changed; the full check only when it is out of date. Opening Base Pay or
+  // Outsource Pay used to run the full check every time.
   async function getUnpaid(){
-    try{
-      const d = await db.collection('epx_meta').doc('unpaid').get();
-      const v = d.exists ? d.data() : null;
-      if(v && v.v === UNPAID_V && v.date === shiftDateStr() && v.since === UNPAID_SINCE) return v;
-    }catch(e){}
-    return computeUnpaid();
+    if(!window.__unpaidStale && _unpaidMem && Date.now() - _unpaidMem.at < 180000) return _unpaidMem.res;
+    if(!window.__unpaidStale){
+      try{
+        const d = await db.collection('epx_meta').doc('unpaid').get();
+        const v = d.exists ? d.data() : null;
+        if(v && !v.dirty && v.v === UNPAID_V && v.date === shiftDateStr() && v.since === UNPAID_SINCE){
+          _unpaidMem = { at: Date.now(), res: v };
+          return v;
+        }
+      }catch(e){}
+    }
+    return computeUnpaid(true);
   }
   function paintUnpaidDots(res){
     [['basepay', res.overdueBase], ['outsourcepay', res.overdueOut]].forEach(([k, n]) => {
@@ -3958,7 +3976,7 @@
   async function drawUnpaidCard(kind, boxId, fill){
     const box = document.getElementById(boxId); if(!box) return;
     box.innerHTML = '<div class="empty">Checking for unpaid days…</div>';
-    const res = await computeUnpaid();
+    const res = await getUnpaid();
     const list = kind === 'out' ? res.out : res.base;
     const TERM = { daily:'Daily', weekly:'Weekly', monthly:'Monthly' };
     const payable = list.filter(e => e.days.length);
@@ -3969,6 +3987,7 @@
     box.innerHTML = `
       <h3>${overdue ? '⚠️' : '💰'} Unpaid ${kind === 'out' ? 'outsource' : 'worked'} days since ${fmtD(UNPAID_SINCE)}</h3>
       ${kind === 'out' ? '' : '<div style="font-size:11px;color:var(--muted);margin:-4px 0 8px;">Monthly-paid staff are not listed — they are paid through payroll.</div>'}
+      <div style="font-size:11px;color:var(--muted);margin:-4px 0 8px;">Checked ${res.builtAt ? new Date(res.builtAt).toLocaleTimeString('en-GB', { timeZone:'Asia/Kuala_Lumpur', hour:'numeric', minute:'2-digit', hour12:true }) : ''} &middot; <a href="#" data-unpaid-recheck style="color:inherit;text-decoration:underline;">Check again</a></div>
       ${!payable.length && !probs.length ? `<div style="color:var(--green);font-weight:600;">✓ Every ${kind === 'out' ? 'approved outsource' : 'worked'} day up to yesterday is on a voucher.</div>` : `
       <div class="help">${payable.length} worker${payable.length === 1 ? '' : 's'} &middot; ${nDays} day${nDays === 1 ? '' : 's'} &middot; RM${total.toFixed(2)}
         ${overdue ? `&middot; <b style="color:var(--red);">${overdue} overdue</b>` : ''}. Tap <b>Pay these</b> to fill the dates below, then check and generate the PV as usual.</div>
@@ -3987,6 +4006,8 @@
         <div style="font-size:11px;color:var(--muted);margin-top:4px;">${kind === 'out' ? 'Set the worker\'s outsource rate in Worker IDs.' : 'Fix the clock record in Clock Log.'}</div>
       </div>` : ''}`}`;
     box.querySelectorAll('[data-payfill]').forEach(b => b.onclick = () => fill(b.dataset.payfill, b.dataset.from, b.dataset.to));
+    const re = box.querySelector('[data-unpaid-recheck]');
+    if(re) re.onclick = (e) => { e.preventDefault(); window.__unpaidStale = true; drawUnpaidCard(kind, boxId, fill); };
   }
 
   async function renderBasePay(){
