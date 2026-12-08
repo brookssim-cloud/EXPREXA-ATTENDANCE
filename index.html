@@ -707,7 +707,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-08m';
+  const APP_BUILD = '2026-12-08n';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -1512,6 +1512,15 @@
     if(!db) return false;
     try{ await db.collection(CASHPV_COLLECTION).doc(pv.no).set(pv); return true; }
     catch(e){ console.error('saveCashPv failed:', e); return false; }
+  }
+  // One day's Cash PVs (Malaysia time), for the list under the form.
+  async function getCashPvsForDay(date){
+    if(!db) return [];
+    try{
+      const from = new Date(date + 'T00:00:00+08:00').toISOString(), to = new Date(addDaysStr(date, 1) + 'T00:00:00+08:00').toISOString();
+      const snap = await db.collection(CASHPV_COLLECTION).where('issuedAt', '>=', from).where('issuedAt', '<', to).get();
+      return snap.docs.map(d => d.data()).sort((a, b) => String(b.issuedAt).localeCompare(String(a.issuedAt)));
+    }catch(e){ console.error('getCashPvsForDay failed:', e); return []; }
   }
   async function getCashPvs(limitN){
     if(!db) return [];
@@ -2706,8 +2715,8 @@
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between;">
           <h3 style="margin:0;">Issued Cash PVs</h3>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <input type="month" id="cpv-month" value="${thisMonth}" style="padding:7px 9px;border:1px solid #DCE1EA;border-radius:8px;">
-            <input id="cpv-search" placeholder="Search no., name, description" style="padding:7px 9px;border:1px solid #DCE1EA;border-radius:8px;min-width:200px;">
+            <input type="date" id="cpv-day" value="${myToday()}" max="${myToday()}" style="padding:7px 9px;border:1px solid #DCE1EA;border-radius:8px;">
+            <input id="cpv-search" placeholder="Search this day"  style="padding:7px 9px;border:1px solid #DCE1EA;border-radius:8px;min-width:200px;">
           </div>
         </div>
         <div id="cpv-list" style="margin-top:12px;"><div class="empty">Loading…</div></div>
@@ -2721,7 +2730,8 @@
       m.style.color = '#C0392B'; m.style.fontWeight = '600';
       m.textContent = 'Petty cash for today (' + myToday().split('-').reverse().join('/') + ') is closed. No more Cash PV can be issued today.';
     }
-    let pvs = await getCashPvs();
+    const pvDay = () => document.getElementById('cpv-day').value || myToday();
+    let pvs = await getCashPvsForDay(pvDay());
     // Which petty cash days are closed, to mark their PVs.
     let closedDays = {}, pettyStartAt = null;
     const loadClosed = async () => {
@@ -2738,12 +2748,10 @@
     await loadClosed();
     const listEl = document.getElementById('cpv-list');
     const draw = () => {
-      const month = document.getElementById('cpv-month').value;
       const q = document.getElementById('cpv-search').value.trim().toLowerCase();
-      const rows = pvs.filter(p => (!month || cpvMonthOf(p.issuedAt) === month)
-        && (!q || [p.no, p.payTo, p.description].some(x => String(x || '').toLowerCase().includes(q))));
+      const rows = pvs.filter(p => !q || [p.no, p.payTo, p.description].some(x => String(x || '').toLowerCase().includes(q)));
       const total = rows.filter(p => p.status !== 'void').reduce((s, p) => s + (Number(p.amount) || 0), 0);
-      if(!rows.length){ listEl.innerHTML = '<div class="empty">No Cash PV for this month yet.</div>'; return; }
+      if(!rows.length){ listEl.innerHTML = '<div class="empty">No Cash PV on ' + pvDay().split('-').reverse().join('/') + '.</div>'; return; }
       listEl.innerHTML = `
         <div class="help" style="margin-bottom:8px;">${rows.length} PV${rows.length === 1 ? '' : 's'} &middot; total paid <b>RM${total.toFixed(2)}</b> (voided ones not counted)</div>
         <table style="width:100%;border-collapse:collapse;font-size:12.5px;table-layout:fixed;">
@@ -2790,8 +2798,8 @@
         else alert('Could not void it. Check the connection and try again.');
       });
     };
-    async function reload(){ pvs = await getCashPvs(); await loadClosed(); draw(); }
-    document.getElementById('cpv-month').onchange = draw;
+    async function reload(){ pvs = await getCashPvsForDay(pvDay()); await loadClosed(); draw(); }
+    document.getElementById('cpv-day').onchange = reload;
     document.getElementById('cpv-search').oninput = draw;
     draw();
 
