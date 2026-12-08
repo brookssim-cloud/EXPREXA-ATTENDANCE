@@ -710,7 +710,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-08a';
+  const APP_BUILD = '2026-12-08b';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -1014,6 +1014,7 @@
   async function appendLog(entry){
     if(!db) return false;
     try{
+      window.__unpaidStale = true;
       await db.collection('epx_log').doc(entry.id).set(entry);
       return true;
     }catch(e){ console.error('appendLog failed:', e); return false; }
@@ -1399,6 +1400,7 @@
   }
   async function savePv(pv){
     if(!db) return false;
+    window.__unpaidStale = true;
     try{ await db.collection('epx_pv').doc(pv.pvNumber).set(pv); return true; }
     catch(e){ console.error('savePv failed:', e); return false; }
   }
@@ -1513,6 +1515,17 @@
   // The log opens on the recent window; "Load full history" is one tap away
   // for anything older, so a smaller default costs nothing in practice.
   const OUTSOURCE_RECENT_LIMIT = 100;
+  // Requests for a date range only. Reading the whole collection on every
+  // Base Pay / Outsource Pay open ran the free daily read quota out.
+  async function getOutsourceBetween(fromDate, toDate){
+    if(!db) return [];
+    try{
+      let q = db.collection('epx_outsource').where('date', '>=', fromDate);
+      if(toDate) q = q.where('date', '<=', toDate);
+      const snap = await q.get();
+      return snap.docs.map(d => d.data());
+    }catch(e){ console.error('getOutsourceBetween failed:', e); return []; }
+  }
   async function getOutsourceRequests(limitN){
     if(!db) return [];
     const n = limitN === undefined ? OUTSOURCE_RECENT_LIMIT : limitN;
@@ -1534,6 +1547,7 @@
   }
   async function saveOutsourceRequest(req){
     if(!db) return false;
+    window.__unpaidStale = true;
     try{ await db.collection('epx_outsource').doc(req.id).set(req); return true; }
     catch(e){ console.error('saveOutsourceRequest failed:', e); return false; }
   }
@@ -1547,6 +1561,7 @@
     if(clean.length === 0) return true;
     try{
       for(let i = 0; i < clean.length; i += 400){
+        window.__unpaidStale = true;
         const batch = db.batch();
         clean.slice(i, i + 400).forEach(id =>
           batch.set(db.collection(collection).doc(id), { paidPv: pvNumber }, { merge: true }));
@@ -3850,7 +3865,12 @@
     }
     return addDaysStr(dateStr, 1);    // daily: the next day
   }
-  async function computeUnpaid(){
+  let _unpaidMem = null;
+  async function computeUnpaid(force){
+    // Opening Base Pay and then Outsource Pay, or flicking between them,
+    // reuses the last check for a few minutes instead of reading it all again.
+    if(!force && !window.__unpaidStale && _unpaidMem && Date.now() - _unpaidMem.at < 180000) return _unpaidMem.res;
+    window.__unpaidStale = false;
     const today = shiftDateStr(), last = addDaysStr(today, -1);
     let prev = null;
     try{ const d = await db.collection('epx_meta').doc('unpaid').get(); prev = d.exists ? d.data() : null; }catch(e){}
@@ -3889,7 +3909,7 @@
       });
     }
     try{
-      const reqs = (await getOutsourceRequests(Infinity)).filter(r => r.status === 'approved' && !r.paidPv && r.date >= UNPAID_SINCE && r.date <= last);
+      const reqs = (await getOutsourceBetween(UNPAID_SINCE, last)).filter(r => r.status === 'approved' && !r.paidPv && r.date >= UNPAID_SINCE && r.date <= last);
       const per = {};
       reqs.forEach(r => { const k = (r.workerId || r.name) + '||' + r.date; (per[k] || (per[k] = { r, hours: 0 })).hours += Number(r.hours) || 0; });
       Object.values(per).forEach(({ r, hours }) => {
@@ -3912,6 +3932,7 @@
     res.overdueOut = res.out.reduce((n,e) => n + e.overdue, 0);
     try{ await db.collection('epx_meta').doc('unpaid').set(res); }catch(e){}
     paintUnpaidDots(res);
+    _unpaidMem = { at: Date.now(), res };
     return res;
   }
   async function getUnpaid(){
@@ -4599,7 +4620,7 @@
       if(!fromDate || !toDate) return;
       if(fromDate > toDate){ alert('"From date" must be before or equal to "To date".'); return; }
       this.disabled = true; this.textContent = 'Loading…';
-      const reqs = (await getOutsourceRequests(Infinity)).filter(r => r.status === 'approved' && !r.paidPv && r.date >= fromDate && r.date <= toDate);
+      const reqs = (await getOutsourceBetween(fromDate, toDate)).filter(r => r.status === 'approved' && !r.paidPv && r.date >= fromDate && r.date <= toDate);
       lastDailyRows = groupOutsource(reqs).sort((a,b)=> a.date === b.date ? a.name.localeCompare(b.name) : a.date.localeCompare(b.date));
       renderDailyTable();
       this.disabled = false; this.textContent = 'Generate';
@@ -4664,7 +4685,7 @@
       const worker = workers.find(w=>w.id===workerId);
       lastWeeklyWorker = worker;
       this.disabled = true; this.textContent = 'Loading…';
-      const reqs = (await getOutsourceRequests(Infinity)).filter(r => r.status === 'approved' && !r.paidPv && r.workerId === workerId);
+      const reqs = (await getOutsourceForWorker(workerId)).filter(r => r.status === 'approved' && !r.paidPv && r.workerId === workerId);
       const grouped = groupOutsource(reqs);
       const byDate = {};
       grouped.forEach(g => byDate[g.date] = g);
