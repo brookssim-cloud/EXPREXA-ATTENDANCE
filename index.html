@@ -707,7 +707,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-08p';
+  const APP_BUILD = '2026-12-09a';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -3224,17 +3224,17 @@
         <colgroup><col style="width:13%"><col style="width:19%"><col><col style="width:13%"><col style="width:13%"><col style="width:14%"></colgroup>
         <thead><tr style="text-align:left;color:#67708A;font-size:10.5px;text-transform:uppercase;">
           <th style="${cell}">Date</th><th style="${cell}">Ref / Inv no.</th><th style="${cell}">Description</th>
-          <th style="${cell}text-align:right;">Debit (out)</th><th style="${cell}text-align:right;">Credit (in)</th><th style="${cell}text-align:right;">Balance</th></tr></thead>
+          <th style="${cell}text-align:right;">Debit (in)</th><th style="${cell}text-align:right;">Credit (out)</th><th style="${cell}text-align:right;">Balance</th></tr></thead>
         <tbody>${rows.map(r => `<tr style="border-top:1px solid #EEF1F5;${tone[r.cls] || ''}">
           <td style="${cell}">${escapeHtml(r.date)}${r.time ? `<div style="font-size:10.5px;opacity:.75;">${escapeHtml(r.time)}</div>` : ''}</td>
           <td style="${cell}"><span class="mono" style="font-size:11px;">${escapeHtml(r.ref || '')}</span>${r.inv ? `<div style="font-size:10.5px;opacity:.8;">Inv: ${escapeHtml(r.inv)}</div>` : ''}</td>
           <td style="${cell}">${escapeHtml(r.desc)}${r.id ? `<div><a href="#" data-pc-remove="${escapeHtml(r.id)}" style="font-size:11px;color:var(--red);">Remove</a></div>` : ''}</td>
-          <td style="${cell}text-align:right;">${r.out}</td>
           <td style="${cell}text-align:right;">${r.in}</td>
+          <td style="${cell}text-align:right;">${r.out}</td>
           <td style="${cell}text-align:right;font-weight:600;">${r.bal == null ? '' : rm(r.bal)}</td>
         </tr>`).join('')}
         <tr style="border-top:2px solid #14213D;font-weight:700;"><td colspan="3" style="${cell}">Total</td>
-          <td style="${cell}text-align:right;">${rm(tOut)}</td><td style="${cell}text-align:right;">${rm(tIn)}</td><td style="${cell}text-align:right;">${rm(bal)}</td></tr>
+          <td style="${cell}text-align:right;">${rm(tIn)}</td><td style="${cell}text-align:right;">${rm(tOut)}</td><td style="${cell}text-align:right;">${rm(bal)}</td></tr>
         </tbody></table>
         <div class="help" style="margin-top:6px;">Blue lines come from Cash PV. An entry can be removed only on the day it was added, before closing.</div>`;
       box.querySelectorAll('[data-pc-remove]').forEach(b => b.onclick = async (ev) => {
@@ -3308,9 +3308,9 @@
       <h1>PETTY CASH STATEMENT</h1><div class="sub" style="font-size:14px;color:#14213D;font-weight:700;">${escapeHtml(dmy(st.from))}</div>
       <div class="sub">${st.closed ? 'Closed &middot; cash counted RM' + rm(st.closed.counted) : 'Not closed yet'}</div>
       <div class="sub" style="font-size:11.5px;">Printed ${escapeHtml(dmy(myToday()))}, ${escapeHtml(new Date().toLocaleTimeString('en-GB', { timeZone:'Asia/Kuala_Lumpur', hour:'numeric', minute:'2-digit', hour12:true }))}</div>
-      <table><thead><tr><th>Date</th><th>Ref</th><th>Inv / receipt no.</th><th>Description</th><th class="n">Debit (out)</th><th class="n">Credit (in)</th><th class="n">Balance</th></tr></thead>
-      <tbody>${st.rows.map(r => `<tr class="${r.cls}"><td>${escapeHtml(r.date)}${r.time ? ' ' + escapeHtml(r.time) : ''}</td><td>${escapeHtml(r.ref || '')}</td><td>${escapeHtml(r.inv || '')}</td><td>${escapeHtml(r.desc)}</td><td class="n">${r.out}</td><td class="n">${r.in}</td><td class="n">${r.bal == null ? '' : rm(r.bal)}</td></tr>`).join('')}</tbody>
-      <tfoot><tr><td colspan="4">Total</td><td class="n">${rm(st.tOut)}</td><td class="n">${rm(st.tIn)}</td><td class="n">${rm(st.end)}</td></tr></tfoot></table>
+      <table><thead><tr><th>Date</th><th>Ref</th><th>Inv / receipt no.</th><th>Description</th><th class="n">Debit (in)</th><th class="n">Credit (out)</th><th class="n">Balance</th></tr></thead>
+      <tbody>${st.rows.map(r => `<tr class="${r.cls}"><td>${escapeHtml(r.date)}${r.time ? ' ' + escapeHtml(r.time) : ''}</td><td>${escapeHtml(r.ref || '')}</td><td>${escapeHtml(r.inv || '')}</td><td>${escapeHtml(r.desc)}</td><td class="n">${r.in}</td><td class="n">${r.out}</td><td class="n">${r.bal == null ? '' : rm(r.bal)}</td></tr>`).join('')}</tbody>
+      <tfoot><tr><td colspan="4">Total</td><td class="n">${rm(st.tIn)}</td><td class="n">${rm(st.tOut)}</td><td class="n">${rm(st.end)}</td></tr></tfoot></table>
       <div class="sign"><div>Prepared by</div><div>Checked by</div></div>
       <button class="printbtn" onclick="window.print()">Print / Save as PDF</button>
     </body></html>`);
