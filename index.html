@@ -707,7 +707,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-09a';
+  const APP_BUILD = '2026-12-11a';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -1626,6 +1626,15 @@
   }
   // A line that moves money: removed entries and voided PVs don't.
   const pettyCounts = l => l.kind === 'entry' || l.kind === 'pv';
+  // Cash already paid out whose receipt has not come back yet. It is still
+  // part of the balance: counted cash + these = the balance carried forward.
+  const pettyAdvTotal = c => Math.round((((c && c.advances) || []).reduce((s, a) => s + (Number(a.amount) || 0), 0)) * 100) / 100;
+  async function pettyLastClose(beforeDate){
+    try{
+      const s = await db.collection(PETTY_CLOSE).where('date', '<', beforeDate).orderBy('date', 'desc').limit(5).get();
+      return s.docs.map(d => d.data()).filter(c => c.status === 'closed').sort((a,b) => b.date.localeCompare(a.date))[0] || null;
+    }catch(e){ console.error('pettyLastClose failed:', e); return null; }
+  }
   // The balance at the end of the day before `date`: from the last closing
   // before it (the counted cash), plus anything after that closing.
   async function pettyBalanceBefore(cfgP, date){
@@ -1634,7 +1643,7 @@
     try{
       const s = await db.collection(PETTY_CLOSE).where('date', '<', date).orderBy('date', 'desc').limit(5).get();
       const last = s.docs.map(d => d.data()).filter(c => c.status === 'closed').sort((a,b) => b.date.localeCompare(a.date))[0];
-      if(last && last.date >= cfgP.startDate){ base = Number(last.counted) || 0; from = addDaysStr(last.date, 1); }
+      if(last && last.date >= cfgP.startDate){ base = Math.round(((Number(last.counted) || 0) + pettyAdvTotal(last)) * 100) / 100; from = addDaysStr(last.date, 1); }
     }catch(e){ console.error('pettyBalanceBefore failed:', e); }
     const to = addDaysStr(date, -1);
     if(from > to) return base;
@@ -3131,8 +3140,10 @@
       const todayClose = await getPettyClose(today);
       if(todayClose){
         box.innerHTML = `<h3>Daily closing · ${fmtD(today)}</h3>
-          <div style="color:var(--green);font-weight:600;">✓ Closed ${escapeHtml(time(todayClose.closedAt))} by ${escapeHtml((todayClose.closedBy && todayClose.closedBy.name) || '')}: counted RM${rm(todayClose.counted)}${todayClose.diff ? ` (${todayClose.diff > 0 ? 'over' : 'short'} RM${rm(Math.abs(todayClose.diff))}: ${escapeHtml(todayClose.reason || '')})` : ', no difference'}.</div>
-          ${CURRENT_ADMIN.isOwner ? `<button class="btn btn-sm" id="pc-reopen" style="width:auto;margin-top:10px;">Reopen ${fmtD(today)}</button>` : ''}`;
+          <div style="color:var(--green);font-weight:600;">✓ Closed ${escapeHtml(time(todayClose.closedAt))} by ${escapeHtml((todayClose.closedBy && todayClose.closedBy.name) || '')}: counted RM${rm(todayClose.counted)}${pettyAdvTotal(todayClose) ? ` + not yet receipted RM${rm(pettyAdvTotal(todayClose))}` : ''}${todayClose.diff ? ` (${todayClose.diff > 0 ? 'over' : 'short'} RM${rm(Math.abs(todayClose.diff))}: ${escapeHtml(todayClose.reason || '')})` : ', no difference'}.</div>
+          ${advListHtml(todayClose)}
+          ${CURRENT_ADMIN.isOwner ? `<button class="btn btn-sm" id="pc-reopen" style="width:auto;margin-top:10px;">Reopen ${fmtD(today)}</button> <button class="btn btn-sm" id="pc-fix" style="width:auto;margin-top:10px;">Correct this closing</button>` : ''}`;
+        const fx = document.getElementById('pc-fix'); if(fx) fx.onclick = () => drawCorrection(todayClose);
         const ro = document.getElementById('pc-reopen');
         if(ro) ro.onclick = async () => {
           const why = await uiAsk('Reopen ' + fmtD(today) + '? Its closing count is cancelled and you can close it again. Reason:');
@@ -3147,41 +3158,111 @@
       const open = await pettyBalanceBefore(cfgP, today);
       const { lines, closes } = await getPettyLines(cfgP, today, today);
       const bal = Math.round((open + lines.filter(pettyCounts).reduce((s,l) => s + l.in - l.out, 0) + closes.reduce((s,c) => s + (Number(c.diff) || 0), 0)) * 100) / 100;
+      const prev = await pettyLastClose(today);
+      // Receipts still outstanding from the last closing are carried over;
+      // remove each one once its receipt is back and entered as Cash out.
+      closingForm(box, { title: 'Daily closing · ' + fmtD(today), bal, advs: ((prev && prev.advances) || []).map(a => Object.assign({}, a)),
+        carried: !!(prev && pettyAdvTotal(prev)), prevDate: prev && prev.date,
+        onSave: async ({ counted, advances, advTotal, df, reason }) => {
+          if(!await uiConfirm(`Close ${fmtD(today)}?\n\nCash counted RM${rm(counted)}` + (advTotal ? `\nNot yet receipted RM${rm(advTotal)}` : '') + `\nBalance carried forward RM${rm(bal + df)}` + (df ? `\n${df > 0 ? 'Over' : 'Short'} RM${rm(Math.abs(df))}: ${reason}` : '') + `\n\nNo more entries can go on ${fmtD(today)} after this.`)) return false;
+          await pettyLog('Day closed', `${fmtD(today)} · counted RM${rm(counted)}` + (advTotal ? ` · not yet receipted RM${rm(advTotal)} (${advances.map(a => a.what + ' RM' + rm(a.amount)).join('; ')})` : '') + (df ? ` · ${df > 0 ? 'over' : 'short'} RM${rm(Math.abs(df))}: ${reason}` : ' · no difference'));
+          await db.collection(PETTY_CLOSE).doc(today).set({ date: today, status:'closed', statement: bal, counted, advances, advTotal, diff: df, reason: df ? reason : '',
+            closedAt: new Date().toISOString(), closedBy: me });
+          return true;
+        } });
+      // The owner can fix the last closing (e.g. cash out whose receipt is not
+      // back was booked as a shortage) without reopening the day.
+      if(CURRENT_ADMIN.isOwner && prev){
+        const fix = document.createElement('div'); fix.style.cssText = 'margin-top:12px;font-size:12.5px;';
+        fix.innerHTML = `<a href="#" id="pc-fix-prev">Correct the ${fmtD(prev.date)} closing</a>`;
+        box.appendChild(fix);
+        document.getElementById('pc-fix-prev').onclick = ev => { ev.preventDefault(); drawCorrection(prev); };
+      }
+    }
+    function advListHtml(c){
+      const a = (c && c.advances) || []; if(!a.length) return '';
+      return `<div style="margin-top:8px;font-size:12.5px;"><div style="color:var(--muted);font-size:11.5px;text-transform:uppercase;font-weight:600;">Not yet receipted, carried forward</div>${a.map(x => `<div>• ${escapeHtml(x.what)}: RM${rm(x.amount)}</div>`).join('')}</div>`;
+    }
+    // One form for closing a day and for correcting a closing.
+    function closingForm(box, o){
+      const advs = o.advs || [];
       box.innerHTML = `
-        <h3>Daily closing · ${fmtD(today)}</h3>
-        <div class="help">Count the cash in the box and enter the total. Closing locks today: no more entries or Cash PVs until tomorrow.</div>
+        <h3>${escapeHtml(o.title)}</h3>
+        ${o.correct ? `<div class="help">Correcting a closing that was already saved. The cash counted stays as it was; fix the receipts not yet back and the reason. The change is kept in the activity log.</div>` : `<div class="help">Count the cash in the box and enter the total. Closing locks today: no more entries or Cash PVs until tomorrow.</div>`}
         <div class="row2">
-          <div class="field"><label>Balance per statement</label><input value="RM${rm(bal)}" disabled></div>
-          <div class="field"><label>Cash counted (RM)</label><input id="pc-count" type="number" inputmode="decimal" step="0.01" placeholder="0.00"></div>
+          <div class="field"><label>Balance per statement</label><input value="RM${rm(o.bal)}" disabled></div>
+          <div class="field"><label>Cash counted (RM)</label><input id="pc-count" type="number" inputmode="decimal" step="0.01" placeholder="0.00" ${o.counted != null ? `value="${o.counted}" disabled` : ''}></div>
         </div>
-        <div id="pc-diff" style="font-weight:700;margin:-4px 0 10px;"></div>
-        <div class="field" id="pc-reason-f" style="display:none;"><label>Reason for the difference</label><input id="pc-reason" placeholder="What happened to the cash"></div>
-        <button class="btn btn-primary" id="pc-close">Close ${fmtD(today)}</button>
+        <div class="field"><label>Paid out, receipt not back yet</label>
+          <div class="help" style="margin-top:0;">Cash already given out (wages, advances, purchases) whose receipt comes back later. It stays in the balance and is carried to the next day. When the receipt comes back, add it as Cash out and remove it here.${o.carried ? ` <b>Carried over from ${fmtD(o.prevDate)}.</b>` : ''}</div>
+          <div id="pc-adv"></div>
+          <button class="btn btn-sm" id="pc-adv-add" style="width:auto;margin-top:6px;">+ Add</button>
+        </div>
+        <div id="pc-diff" style="font-weight:700;margin:4px 0 10px;"></div>
+        <div class="field" id="pc-reason-f" style="display:none;"><label>Reason for the difference</label><input id="pc-reason" placeholder="What happened to the cash" value="${escapeHtml(o.reason || '')}"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;"><button class="btn btn-primary" id="pc-close" style="width:auto;flex:1;">${o.correct ? 'Save correction' : 'Close ' + fmtD(today)}</button>${o.correct ? '<button class="btn" id="pc-cancel-fix" style="width:auto;">Cancel</button>' : ''}</div>
         <div id="pc-close-msg" style="margin-top:10px;font-size:13px;color:var(--red);"></div>`;
       const cnt = document.getElementById('pc-count');
-      const diffOf = () => Math.round(((parseFloat(cnt.value) || 0) - bal) * 100) / 100;
-      cnt.oninput = () => {
-        const d = document.getElementById('pc-diff'), has = cnt.value.trim() !== '', df = diffOf();
-        d.textContent = !has ? '' : df === 0 ? '✓ Matches the statement' : (df > 0 ? 'Over by RM' : 'Short by RM') + rm(Math.abs(df));
+      const advBox = document.getElementById('pc-adv');
+      const advTotal = () => Math.round(advs.reduce((s, a) => s + (parseFloat(a.amount) || 0), 0) * 100) / 100;
+      const diffOf = () => Math.round(((parseFloat(cnt.value) || 0) + advTotal() - o.bal) * 100) / 100;
+      const upd = () => {
+        const d = document.getElementById('pc-diff'), has = cnt.value.trim() !== '', df = diffOf(), at = advTotal();
+        d.innerHTML = !has ? '' : `<span style="font-weight:500;color:var(--muted);">Counted RM${rm(parseFloat(cnt.value) || 0)}${at ? ` + not yet receipted RM${rm(at)}` : ''} = RM${rm((parseFloat(cnt.value) || 0) + at)}</span><br>` + (df === 0 ? '✓ Matches the statement' : (df > 0 ? 'Over by RM' : 'Short by RM') + rm(Math.abs(df)));
         d.style.color = !has ? '' : df === 0 ? 'var(--green)' : 'var(--red)';
         document.getElementById('pc-reason-f').style.display = has && df !== 0 ? '' : 'none';
       };
+      const drawAdv = () => {
+        advBox.innerHTML = advs.map((a, i) => `<div style="display:flex;gap:6px;margin-top:6px;">
+          <input data-adv-what="${i}" value="${escapeHtml(a.what || '')}" placeholder="What / to whom, e.g. Partimer wages" style="flex:1;min-width:0;padding:8px 9px;border:1px solid var(--line);border-radius:8px;">
+          <input data-adv-amt="${i}" type="number" inputmode="decimal" step="0.01" value="${a.amount === '' || a.amount == null ? '' : a.amount}" placeholder="RM" style="width:96px;padding:8px 9px;border:1px solid var(--line);border-radius:8px;">
+          <button class="btn btn-sm" data-adv-rm="${i}" style="width:auto;">✕</button></div>`).join('') || '<div style="font-size:12.5px;color:var(--muted);">None.</div>';
+        advBox.querySelectorAll('[data-adv-what]').forEach(x => x.oninput = () => { advs[+x.dataset.advWhat].what = x.value; });
+        advBox.querySelectorAll('[data-adv-amt]').forEach(x => x.oninput = () => { advs[+x.dataset.advAmt].amount = x.value; upd(); });
+        advBox.querySelectorAll('[data-adv-rm]').forEach(x => x.onclick = () => { advs.splice(+x.dataset.advRm, 1); drawAdv(); upd(); });
+      };
+      document.getElementById('pc-adv-add').onclick = () => { advs.push({ what:'', amount:'' }); drawAdv(); const w = advBox.querySelectorAll('[data-adv-what]'); if(w.length) w[w.length - 1].focus(); };
+      drawAdv(); cnt.oninput = upd; upd();
+      const cf = document.getElementById('pc-cancel-fix'); if(cf) cf.onclick = () => drawAll();
       document.getElementById('pc-close').onclick = async () => {
-        const m = document.getElementById('pc-close-msg');
+        const m = document.getElementById('pc-close-msg'); m.textContent = '';
         if(cnt.value.trim() === '' || !(parseFloat(cnt.value) >= 0)){ m.textContent = 'Enter the cash counted.'; return; }
+        const advances = [];
+        for(const a of advs){
+          const what = String(a.what || '').trim(), amount = Math.round((parseFloat(a.amount) || 0) * 100) / 100;
+          if(!what && !amount) continue;
+          if(!what){ m.textContent = 'Say what each receipt-pending payment is for.'; return; }
+          if(!(amount > 0)){ m.textContent = 'Enter the amount for "' + what + '".'; return; }
+          advances.push({ what, amount });
+        }
         const counted = Math.round(parseFloat(cnt.value) * 100) / 100, df = diffOf();
         const reason = (document.getElementById('pc-reason').value || '').trim();
         if(df !== 0 && !reason){ m.textContent = 'Give a reason for the difference.'; return; }
-        if(!await uiConfirm(`Close ${fmtD(today)} with RM${rm(counted)} counted${df ? ` (${df > 0 ? 'over' : 'short'} RM${rm(Math.abs(df))})` : ''}?\n\nNo more entries can go on ${fmtD(today)} after this.`)) return;
-        const b = document.getElementById('pc-close'); b.disabled = true; b.textContent = 'Closing…';
+        const b = document.getElementById('pc-close'); b.disabled = true;
         try{
-          await pettyLog('Day closed', `${fmtD(today)} · counted RM${rm(counted)}` + (df ? ` · ${df > 0 ? 'over' : 'short'} RM${rm(Math.abs(df))}: ${reason}` : ' · no difference'));
-          await db.collection(PETTY_CLOSE).doc(today).set({ date: today, status:'closed', statement: bal, counted, diff: df, reason: df ? reason : '',
-            closedAt: new Date().toISOString(), closedBy: me });
-          cnt.value = '';
+          const ok = await o.onSave({ counted, advances, advTotal: Math.round(advances.reduce((s, a) => s + a.amount, 0) * 100) / 100, df, reason });
+          if(ok === false){ b.disabled = false; return; }
           drawAll();
-        }catch(e){ b.disabled = false; b.textContent = 'Close ' + fmtD(today); m.textContent = 'Could not save. Check the connection and try again.'; }
+        }catch(e){ console.error(e); b.disabled = false; m.textContent = 'Could not save. Check the connection and try again.'; }
       };
+    }
+    // Owner only: fix the receipts-not-back list and reason of a saved closing.
+    // Only the latest closing can be corrected, so later days stay consistent.
+    async function drawCorrection(c){
+      const latest = await pettyLastClose(addDaysStr(today, 2));
+      if(!latest || latest.date !== c.date){ uiNote('Only the latest closing can be corrected.'); return; }
+      const box = document.getElementById('pc-close-card');
+      const bal = Number(c.statement) || 0;
+      closingForm(box, { title: 'Correct closing · ' + fmtD(c.date), bal, counted: Number(c.counted) || 0, correct: true, reason: c.reason || '',
+        advs: (c.advances || []).map(a => Object.assign({}, a)),
+        onSave: async ({ advances, advTotal, df, reason }) => {
+          if(!await uiConfirm(`Save the correction for ${fmtD(c.date)}?\n\nNot yet receipted RM${rm(advTotal)}\nBalance carried forward RM${rm(bal + df)}` + (df ? `\n${df > 0 ? 'Over' : 'Short'} RM${rm(Math.abs(df))}: ${reason}` : '\nNo difference'))) return false;
+          const before = { diff: c.diff || 0, reason: c.reason || '', advances: c.advances || [] };
+          await db.collection(PETTY_CLOSE).doc(c.date).set(Object.assign({}, c, { advances, advTotal, diff: df, reason: df ? reason : '',
+            corrections: (c.corrections || []).concat([{ at: new Date().toISOString(), by: me, before }]) }));
+          await pettyLog('Closing corrected', `${fmtD(c.date)} · was ${before.diff ? (before.diff > 0 ? 'over' : 'short') + ' RM' + rm(Math.abs(before.diff)) : 'no difference'}${before.advances.length ? ', not yet receipted RM' + rm(pettyAdvTotal(before)) : ''} · now not yet receipted RM${rm(advTotal)}${advances.length ? ' (' + advances.map(a => a.what + ' RM' + rm(a.amount)).join('; ') + ')' : ''}${df ? ', ' + (df > 0 ? 'over' : 'short') + ' RM' + rm(Math.abs(df)) + ': ' + reason : ', no difference'}`);
+          return true;
+        } });
     }
 
     async function drawStatement(){
@@ -3212,13 +3293,14 @@
         if(c){
           if(c.diff){ bal += c.diff; if(c.diff > 0) tIn += c.diff; else tOut += -c.diff;
             rows.push({ cls:'adj', date: fmtD(d), ref:'', desc: 'Closing difference: ' + (c.reason || ''), out: c.diff < 0 ? rm(-c.diff) : '', in: c.diff > 0 ? rm(c.diff) : '', bal }); }
-          rows.push({ cls:'close', date: fmtD(d), ref:'', desc: 'Closed · counted RM' + rm(c.counted) + ' by ' + ((c.closedBy && c.closedBy.name) || ''), out:'', in:'', bal: null });
+          (c.advances || []).forEach(a => rows.push({ cls:'adv', date: fmtD(d), ref:'', desc: 'Paid out, receipt not back yet: ' + a.what + ' · RM' + rm(a.amount), out:'', in:'', bal: null }));
+          rows.push({ cls:'close', date: fmtD(d), ref:'', desc: 'Closed · counted RM' + rm(c.counted) + (pettyAdvTotal(c) ? ' + not yet receipted RM' + rm(pettyAdvTotal(c)) + ' = RM' + rm((Number(c.counted) || 0) + pettyAdvTotal(c)) : '') + ' by ' + ((c.closedBy && c.closedBy.name) || '') + ((c.corrections || []).length ? ' (corrected)' : ''), out:'', in:'', bal: null });
         }
       });
       stmt = { month, from, to: lastDay, rows, tIn, tOut, end: bal, closed: closes.find(c => c.date === from) || null };
       const pb = document.getElementById('pc-print');
       if(pb){ pb.style.opacity = stmt.closed ? '' : '.45'; pb.title = stmt.closed ? '' : 'Close the day first to print'; }
-      const tone = { pv:'color:#2557A7;', gone:'opacity:.5;text-decoration:line-through;', open:'background:#F7F8FB;font-weight:600;', adj:'color:var(--red);', close:'background:#F1F8F4;color:var(--green);font-size:11.5px;' };
+      const tone = { adv:'color:#8A5A00;background:#FFF8EA;font-size:11.5px;', pv:'color:#2557A7;', gone:'opacity:.5;text-decoration:line-through;', open:'background:#F7F8FB;font-weight:600;', adj:'color:var(--red);', close:'background:#F1F8F4;color:var(--green);font-size:11.5px;' };
       const cell = 'padding:6px 4px;vertical-align:top;overflow-wrap:anywhere;';
       box.innerHTML = `<table style="width:100%;border-collapse:collapse;font-size:12px;table-layout:fixed;">
         <colgroup><col style="width:13%"><col style="width:19%"><col><col style="width:13%"><col style="width:13%"><col style="width:14%"></colgroup>
@@ -3298,7 +3380,7 @@
       h1{text-align:center;font-size:17px;letter-spacing:1.5px;margin:18px 0 4px;} .sub{text-align:center;font-size:12.5px;color:#67708A;margin-bottom:14px;}
       table{width:100%;border-collapse:collapse;font-size:11.5px;} th,td{border-bottom:1px solid #DCE1EA;padding:6px 5px;text-align:left;vertical-align:top;}
       th{background:#F1F3F8;font-size:10px;text-transform:uppercase;} .n{text-align:right;white-space:nowrap;}
-      tr.gone td{color:#9AA3B5;text-decoration:line-through;} tr.open td{font-weight:700;background:#F7F8FB;} tr.close td{color:#1E8E5A;font-size:10.5px;} tr.adj td{color:#C0392B;}
+      tr.gone td{color:#9AA3B5;text-decoration:line-through;} tr.open td{font-weight:700;background:#F7F8FB;} tr.close td{color:#1E8E5A;font-size:10.5px;} tr.adj td{color:#C0392B;} tr.adv td{color:#8A5A00;background:#FFF8EA;font-size:10.5px;}
       tfoot td{font-weight:700;border-top:2px solid #14213D;}
       .sign{display:flex;justify-content:space-between;margin-top:50px;gap:40px;} .sign div{width:40%;border-top:1px solid #14213D;padding-top:6px;font-size:11.5px;}
       .printbtn{margin-top:24px;padding:10px 22px;background:#14213D;color:#fff;border:none;border-radius:8px;font-size:14px;cursor:pointer;}
@@ -3306,7 +3388,7 @@
     </style></head><body>
       <div class="lh">${CASHPV_LETTERHEAD ? `<img src="${CASHPV_LETTERHEAD}" alt="">` : `<b>${escapeHtml((cfg && cfg.companyName) || 'EXPREXA LOGISTICS')}</b>`}</div>
       <h1>PETTY CASH STATEMENT</h1><div class="sub" style="font-size:14px;color:#14213D;font-weight:700;">${escapeHtml(dmy(st.from))}</div>
-      <div class="sub">${st.closed ? 'Closed &middot; cash counted RM' + rm(st.closed.counted) : 'Not closed yet'}</div>
+      <div class="sub">${st.closed ? 'Closed &middot; cash counted RM' + rm(st.closed.counted) + (pettyAdvTotal(st.closed) ? ' + not yet receipted RM' + rm(pettyAdvTotal(st.closed)) + ' &middot; balance carried forward RM' + rm(st.end) : '') : 'Not closed yet'}</div>
       <div class="sub" style="font-size:11.5px;">Printed ${escapeHtml(dmy(myToday()))}, ${escapeHtml(new Date().toLocaleTimeString('en-GB', { timeZone:'Asia/Kuala_Lumpur', hour:'numeric', minute:'2-digit', hour12:true }))}</div>
       <table><thead><tr><th>Date</th><th>Ref</th><th>Inv / receipt no.</th><th>Description</th><th class="n">Debit (in)</th><th class="n">Credit (out)</th><th class="n">Balance</th></tr></thead>
       <tbody>${st.rows.map(r => `<tr class="${r.cls}"><td>${escapeHtml(r.date)}${r.time ? ' ' + escapeHtml(r.time) : ''}</td><td>${escapeHtml(r.ref || '')}</td><td>${escapeHtml(r.inv || '')}</td><td>${escapeHtml(r.desc)}</td><td class="n">${r.in}</td><td class="n">${r.out}</td><td class="n">${r.bal == null ? '' : rm(r.bal)}</td></tr>`).join('')}</tbody>
