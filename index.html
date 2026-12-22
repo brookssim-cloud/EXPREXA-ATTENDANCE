@@ -707,7 +707,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-22c';
+  const APP_BUILD = '2026-12-22d';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -2076,16 +2076,18 @@
         <thead><tr><th style="width:20%;">Date</th><th style="width:15%;">In</th><th style="width:15%;">Out</th><th style="width:15%;">Hrs</th><th style="width:35%;">Status</th></tr></thead>
         <tbody>${rows.map(r => {
           const rm = remarks[r.date];
-          return `<tr data-ma-day="${r.date}" style="cursor:pointer;">
+          // Only a day with something to explain takes a remark.
+          const issue = r.absent || r.late > 0 || r.early > 0 || r.noOut || (r.off && r.clockIn);
+          return `<tr ${issue ? `data-ma-day="${r.date}" style="cursor:pointer;"` : ''}>
           <td>${escapeHtml(shortDay(r.date))}${r.shiftStart ? `<div style="font-size:10px;color:var(--muted);">start ${escapeHtml(r.shiftStart)}</div>` : (r.off ? '<div style="font-size:10px;color:#6D28D9;">rest day</div>' : '')}</td>
           <td style="font-family:'IBM Plex Mono',monospace;">${r.clockIn ? hhmm(r.clockIn.ts) : '—'}</td>
           <td style="font-family:'IBM Plex Mono',monospace;">${r.clockOut ? hhmm(r.clockOut.ts) : (r.noOut ? '<span style="color:var(--red);">none</span>' : '—')}</td>
           <td style="font-family:'IBM Plex Mono',monospace;">${r.worked != null ? Math.floor(r.worked / 60) + 'h' + String(r.worked % 60).padStart(2, '0') : '—'}</td>
-          <td>${statusOf(r)}</td></tr>
+          <td>${statusOf(r)}${issue && !rm ? '<div style="font-size:10px;color:var(--muted);margin-top:2px;">✎ tap to add remark</div>' : ''}</td></tr>
           <tr class="ma-rm" data-ma-rm="${r.date}"><td colspan="5" style="padding:${rm ? '2px 10px 8px' : '0 10px'};border-top:none;">
             ${rm ? `<div style="font-size:11.5px;color:#334155;">💬 ${escapeHtml(rm.text)}</div>` : ''}</td></tr>`; }).join('')}</tbody></table>`
         : `<div class="empty">No clock records this month. · Tiada rekod bulan ini.</div>`}
-      <div style="font-size:11px;color:var(--muted);margin-top:10px;line-height:1.5;">Tap a day to add a remark (e.g. why you were absent, late, left early or forgot to clock out). Your admin sees it with your attendance. · Tekan pada hari untuk tulis catatan.</div>`;
+      <div style="font-size:11px;color:var(--muted);margin-top:10px;line-height:1.5;">Tap a day marked absent, late, early out, no clock-out or off-day work to add a remark explaining it. Your admin sees it with your attendance. · Tekan pada hari untuk tulis catatan.</div>`;
     // Tap a day → remark box under it.
     out.querySelectorAll('[data-ma-day]').forEach(tr => tr.onclick = () => {
       const d = tr.dataset.maDay, cell = out.querySelector(`[data-ma-rm="${d}"] td`);
