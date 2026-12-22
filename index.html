@@ -707,7 +707,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-11b';
+  const APP_BUILD = '2026-12-22a';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -1934,6 +1934,101 @@
     renderClockForm(body, cfg, today);
   }
 
+
+  // ---- A worker's own attendance for a month ----
+  // Their clock-in and clock-out for each day of the month, hours worked,
+  // and lateness worked out by the same rules as the admin Lateness tab
+  // (roster shift or Work start time, grace period, excuses). Only their own
+  // records are read: a query on their worker id and the month's dates.
+  // That query needs a Firestore index (epx_log: workerId + date); until it
+  // exists, it falls back to all of their records and keeps the month.
+  async function getMyLogForMonth(workerId, fromD, toD){
+    try{
+      const snap = await db.collection('epx_log').where('workerId', '==', workerId)
+        .where('date', '>=', fromD).where('date', '<=', toD).get();
+      return snap.docs.map(d => d.data());
+    }catch(e){
+      console.warn('Month query needs the epx_log index (workerId + date); using the slower way.', e && e.message);
+      const snap = await db.collection('epx_log').where('workerId', '==', workerId).get();
+      return snap.docs.map(d => d.data()).filter(x => x.date >= fromD && x.date <= toD);
+    }
+  }
+  async function renderMyAttendance(body, worker, onBack, ym){
+    const now = shiftDateStr();
+    ym = ym || now.slice(0, 7);
+    const [Y, M] = ym.split('-').map(Number);
+    const days = new Date(Y, M, 0).getDate();
+    const fromD = ym + '-01', toD = ym + '-' + String(days).padStart(2, '0');
+    const monthName = new Date(Y, M - 1, 1).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+    const shiftYm = d => { const dt = new Date(Y, M - 1 + d, 1); return dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0'); };
+    body.innerHTML = `
+      <a class="backlink" href="#" id="ma-back">&lsaquo; Back</a>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:12px 0 10px;">
+        <button class="btn btn-ghost btn-sm" id="ma-prev">&lsaquo;</button>
+        <div style="text-align:center;">
+          <div style="font-family:'Space Grotesk',sans-serif;font-weight:700;font-size:17px;">${escapeHtml(monthName)}</div>
+          <div style="font-size:11.5px;color:var(--muted);">${escapeHtml(worker.name)} · Kehadiran saya</div>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="ma-next" ${ym >= now.slice(0, 7) ? 'disabled' : ''}>&rsaquo;</button>
+      </div>
+      <div id="ma-body"><div class="empty">Loading…</div></div>`;
+    document.getElementById('ma-back').onclick = e => { e.preventDefault(); onBack(); };
+    document.getElementById('ma-prev').onclick = () => renderMyAttendance(body, worker, onBack, shiftYm(-1));
+    document.getElementById('ma-next').onclick = () => renderMyAttendance(body, worker, onBack, shiftYm(1));
+    const out = document.getElementById('ma-body');
+    let entries = [], shifts = [], rcfg = {}, allW = [], ov = {};
+    try{
+      [entries, shifts, rcfg, allW, ov] = await Promise.all([
+        getMyLogForMonth(worker.id, fromD, toD), getRosterShifts(), getRosterConfig(), getWorkers(), getRosterOverrides(ym)
+      ]);
+    }catch(e){ out.innerHTML = `<div class="empty">Could not load: ${escapeHtml(e.message || String(e))}</div>`; return; }
+    const me = allW.find(w => w.id === worker.id) || worker;
+    const rows = groupEntriesByNameDate(entries.filter(x => x.workerId === worker.id))
+      .sort((a, b) => a.date.localeCompare(b.date));
+    rows.forEach(r => {
+      const sh = me.onRoster ? shiftForWorkerOn(me, r.date, rcfg || {}, shifts, allW, ov) : shiftFromWorkStart(me, r.date);
+      r.shiftStart = sh && sh.id !== 'OFF' && sh.start ? sh.start : '';
+      r.late = (sh && sh.id !== 'OFF' && r.clockIn) ? latenessMinutes(sh, r.clockIn.ts) : null;
+    });
+    // Excuses only for the days that were late: one small read each.
+    const lateDays = rows.filter(r => r.late > 0);
+    await Promise.all(lateDays.map(async r => {
+      try{ const d = await db.collection('epx_late_exception').doc(lateKey(worker.id, r.date)).get(); r.excused = d.exists; }catch(e){}
+    }));
+    const present = rows.filter(r => r.clockIn).length;
+    const lateOpen = lateDays.filter(r => !r.excused);
+    const lateMins = lateOpen.reduce((a, r) => a + r.late, 0);
+    const workedMins = rows.reduce((a, r) => a + (r.worked || 0), 0);
+    const noOut = rows.filter(r => r.clockIn && !r.clockOut && r.date < now).length;
+    const shortDay = d => new Date(d + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit' });
+    // 24-hour times so a whole row fits on a phone without wrapping.
+    const hhmm = ts => { const d = new Date(ts); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+    const stat = (n, label, col) => `<div style="flex:1;min-width:70px;text-align:center;padding:8px 4px;border:1px solid var(--line);border-radius:10px;">
+      <div style="font-family:'IBM Plex Mono',monospace;font-size:19px;font-weight:700;color:${col};">${n}</div>
+      <div style="font-size:10px;color:var(--muted);line-height:1.3;">${label}</div></div>`;
+    out.innerHTML = `
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
+        ${stat(present, 'DAYS IN<br>HADIR', 'var(--ink)')}
+        ${stat(lateOpen.length, 'TIMES LATE<br>KALI LEWAT', lateOpen.length ? 'var(--red)' : 'var(--green)')}
+        ${stat(lateMins ? fmtLate(lateMins) : '0m', 'TOTAL LATE<br>JUMLAH LEWAT', lateMins ? 'var(--red)' : 'var(--green)')}
+        ${stat(Math.floor(workedMins / 60) + 'h', 'HOURS<br>JAM', 'var(--ink)')}
+      </div>
+      ${noOut ? `<div class="banner banner-warn" style="margin-bottom:10px;">${noOut} day${noOut === 1 ? '' : 's'} with no clock-out. Tell your supervisor. · ${noOut} hari tiada clock-out.</div>` : ''}
+      ${rows.length ? `<table class="logtable" style="width:100%;table-layout:fixed;font-size:12.5px;">
+        <thead><tr><th style="width:22%;">Date</th><th style="width:18%;">In</th><th style="width:18%;">Out</th><th style="width:15%;">Hrs</th><th style="width:27%;">Late</th></tr></thead>
+        <tbody>${rows.map(r => `<tr>
+          <td>${escapeHtml(shortDay(r.date))}${r.shiftStart ? `<div style="font-size:10px;color:var(--muted);">start ${escapeHtml(r.shiftStart)}</div>` : ''}</td>
+          <td style="font-family:'IBM Plex Mono',monospace;">${r.clockIn ? hhmm(r.clockIn.ts) : '—'}</td>
+          <td style="font-family:'IBM Plex Mono',monospace;">${r.clockOut ? hhmm(r.clockOut.ts) : (r.date < now ? '<span style="color:var(--red);">none</span>' : '—')}</td>
+          <td style="font-family:'IBM Plex Mono',monospace;">${r.worked != null ? Math.floor(r.worked / 60) + 'h' + String(r.worked % 60).padStart(2, '0') : '—'}</td>
+          <td>${r.late == null ? '<span style="color:var(--muted);">—</span>' : r.late === 0 ? '<span style="color:var(--green);font-weight:600;">On time</span>'
+            : r.excused ? `<span style="color:var(--muted);text-decoration:line-through;">${fmtLate(r.late)}</span> <span style="color:var(--green);font-weight:600;">Excused</span>`
+            : `<span style="color:var(--red);font-weight:700;">Late ${fmtLate(r.late)}</span>`}</td>
+        </tr>`).join('')}</tbody></table>`
+        : `<div class="empty">No clock records this month. · Tiada rekod bulan ini.</div>`}
+      <div style="font-size:11px;color:var(--muted);margin-top:10px;line-height:1.5;">Late is counted from your shift start once past the grace period. An excused lateness is not counted. Something wrong? Speak to your supervisor.</div>`;
+  }
+
   async function renderMySubmissions(worker){
     const mine = await getOutsourceForWorker(worker.id);
     if(mine.length === 0) return '<div style="font-size:12.5px;color:var(--muted);">No submissions yet.</div>';
@@ -2253,6 +2348,7 @@
             ${canClock ? `<button class="btn btn-primary" id="menu-clock" style="width:100%;padding:16px;font-size:15px;">🕐 Clock In / Clock Out</button>` : ''}
             ${canOutsource ? `<button class="btn btn-ghost" id="menu-outsource" style="width:100%;padding:16px;font-size:15px;">📝 Outsource Request</button>` : ''}
             ${worker.onRoster ? `<button class="btn btn-ghost" id="menu-shift" style="width:100%;padding:16px;font-size:15px;">📅 My Shifts</button>` : ''}
+            ${canClock ? `<button class="btn btn-ghost" id="menu-myatt" style="width:100%;padding:16px;font-size:15px;">🗓️ My Attendance · Kehadiran Saya</button>` : ''}
           </div>
         `;
         const cBtn = document.getElementById('menu-clock');
@@ -2265,6 +2361,8 @@
         if(oBtn) oBtn.onclick = ()=> renderOutsourceForm(body, worker, ()=> showWorkerMenu(worker));
         const sBtn = document.getElementById('menu-shift');
         if(sBtn) sBtn.onclick = ()=> renderWorkerRoster(body, worker, ()=> showWorkerMenu(worker));
+        const aBtn = document.getElementById('menu-myatt');
+        if(aBtn) aBtn.onclick = ()=> renderMyAttendance(body, worker, ()=> showWorkerMenu(worker));
       }
 
       const doLogin = async () => {
