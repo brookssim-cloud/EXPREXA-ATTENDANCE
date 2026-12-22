@@ -707,7 +707,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-22d';
+  const APP_BUILD = '2026-12-22e';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -1984,6 +1984,10 @@
   async function renderMyAttendance(body, worker, onBack, ym){
     const now = shiftDateStr();
     ym = ym || now.slice(0, 7);
+    // Workers see this month and last month only.
+    const curYm = now.slice(0, 7);
+    const prevYm = (() => { const [cy, cm] = curYm.split('-').map(Number); const dt = new Date(cy, cm - 2, 1); return dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0'); })();
+    if(ym < prevYm || ym > curYm) ym = curYm;
     const [Y, M] = ym.split('-').map(Number);
     const days = new Date(Y, M, 0).getDate();
     const fromD = ym + '-01', toD = ym + '-' + String(days).padStart(2, '0');
@@ -1992,12 +1996,12 @@
     body.innerHTML = `
       <a class="backlink" href="#" id="ma-back">&lsaquo; Back</a>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:12px 0 10px;">
-        <button class="btn btn-ghost btn-sm" id="ma-prev">&lsaquo;</button>
+        <button class="btn btn-ghost btn-sm" id="ma-prev" ${ym <= prevYm ? 'disabled style="visibility:hidden;"' : ''}>&lsaquo;</button>
         <div style="text-align:center;">
           <div style="font-family:'Space Grotesk',sans-serif;font-weight:700;font-size:17px;">${escapeHtml(monthName)}</div>
           <div style="font-size:11.5px;color:var(--muted);">${escapeHtml(worker.name)} · Kehadiran saya</div>
         </div>
-        <button class="btn btn-ghost btn-sm" id="ma-next" ${ym >= now.slice(0, 7) ? 'disabled' : ''}>&rsaquo;</button>
+        <button class="btn btn-ghost btn-sm" id="ma-next" ${ym >= curYm ? 'disabled style="visibility:hidden;"' : ''}>&rsaquo;</button>
       </div>
       <div id="ma-body"><div class="empty">Loading…</div></div>`;
     document.getElementById('ma-back').onclick = e => { e.preventDefault(); onBack(); };
