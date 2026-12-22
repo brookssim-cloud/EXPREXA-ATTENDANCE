@@ -707,7 +707,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-22a';
+  const APP_BUILD = '2026-12-22c';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -1342,6 +1342,34 @@
     if(mins < 60) return mins + 'm';
     const h = Math.floor(mins/60), m = mins % 60;
     return m ? `${h}h${String(m).padStart(2,'0')}` : `${h}h`;
+  }
+  // Minutes a clock-out came before the shift's end. The end is on the
+  // shift's own day, or the next day for a shift that runs past midnight.
+  // Five minutes' leeway, so leaving at 16:42 for a 16:45 end isn't flagged.
+  const EARLY_OUT_GRACE = 5;
+  function earlyOutMinutes(shift, dateStr, inTsISO, outTsISO){
+    if(!shift || shift.id === 'OFF' || !shift.start || !shift.end || !outTsISO) return null;
+    const [sh, sm] = shift.start.split(':').map(Number), [eh, em] = shift.end.split(':').map(Number);
+    let dur = (eh * 60 + em) - (sh * 60 + sm); if(dur <= 0) dur += 1440;
+    // Anchor on the scheduled start of the day the record belongs to.
+    const start = new Date(dateStr + 'T00:00:00'); start.setHours(sh, sm, 0, 0);
+    const end = new Date(start.getTime() + dur * 60000);
+    const diff = Math.round((end - new Date(outTsISO)) / 60000);
+    return diff > EARLY_OUT_GRACE ? diff : 0;
+  }
+  // A worker's own remark on one day of their attendance (why they were
+  // absent, late, left early, forgot to clock out…). One doc per
+  // worker-day; shown to admins on the Lateness tab and in the CSV export.
+  async function getAttRemarksBetween(fromD, toD){
+    try{
+      const snap = await db.collection('epx_att_remark').where('date', '>=', fromD).where('date', '<=', toD).get();
+      const map = {}; snap.docs.forEach(d => { map[d.id] = d.data(); }); return map;
+    }catch(e){ console.error('Could not load worker remarks:', e); return {}; }
+  }
+  async function saveAttRemark(worker, dateStr, text){
+    const ref = db.collection('epx_att_remark').doc(lateKey(worker.id, dateStr));
+    if(!text) return ref.delete();
+    return ref.set({ workerId: worker.id, name: worker.name || '', date: dateStr, text: text.slice(0, 500), at: new Date().toISOString() });
   }
   function lateLabel(mins){
     if(mins === null) return '';
@@ -1979,54 +2007,110 @@
     let entries = [], shifts = [], rcfg = {}, allW = [], ov = {};
     try{
       [entries, shifts, rcfg, allW, ov] = await Promise.all([
-        getMyLogForMonth(worker.id, fromD, toD), getRosterShifts(), getRosterConfig(), getWorkers(), getRosterOverrides(ym)
+        // The one-document worker directory the clock-in page uses (1 read),
+        // not every worker's own document (one read each).
+        getMyLogForMonth(worker.id, fromD, toD), getRosterShifts(), getRosterConfig(), getWorkersForClock(), getRosterOverrides(ym)
       ]);
     }catch(e){ out.innerHTML = `<div class="empty">Could not load: ${escapeHtml(e.message || String(e))}</div>`; return; }
     const me = allW.find(w => w.id === worker.id) || worker;
-    const rows = groupEntriesByNameDate(entries.filter(x => x.workerId === worker.id))
-      .sort((a, b) => a.date.localeCompare(b.date));
-    rows.forEach(r => {
-      const sh = me.onRoster ? shiftForWorkerOn(me, r.date, rcfg || {}, shifts, allW, ov) : shiftFromWorkStart(me, r.date);
-      r.shiftStart = sh && sh.id !== 'OFF' && sh.start ? sh.start : '';
-      r.late = (sh && sh.id !== 'OFF' && r.clockIn) ? latenessMinutes(sh, r.clockIn.ts) : null;
-    });
-    // Excuses only for the days that were late: one small read each.
-    const lateDays = rows.filter(r => r.late > 0);
-    await Promise.all(lateDays.map(async r => {
-      try{ const d = await db.collection('epx_late_exception').doc(lateKey(worker.id, r.date)).get(); r.excused = d.exists; }catch(e){}
-    }));
-    const present = rows.filter(r => r.clockIn).length;
-    const lateOpen = lateDays.filter(r => !r.excused);
+    const byDate = {};
+    groupEntriesByNameDate(entries.filter(x => x.workerId === worker.id)).forEach(g => { byDate[g.date] = g; });
+    const shiftOn = d => me.onRoster ? shiftForWorkerOn(me, d, rcfg || {}, shifts, allW, ov) : shiftFromWorkStart(me, d);
+    // Every day of the month up to today: days with a clock record, and
+    // scheduled working days with none (absent). Rest days with no record
+    // are left out.
+    const rows = [];
+    for(let i = 1; i <= days; i++){
+      const d = ym + '-' + String(i).padStart(2, '0');
+      if(d > now) break;
+      const g = byDate[d], sh = shiftOn(d), off = !!(sh && sh.id === 'OFF');
+      if(!g){
+        if(sh && !off && d < now) rows.push({ date: d, absent: true, shiftStart: sh.start || '' });
+        continue;
+      }
+      const r = Object.assign({}, g, { shiftStart: sh && !off ? (sh.start || '') : '', off });
+      r.late = (sh && !off && r.clockIn) ? latenessMinutes(sh, r.clockIn.ts) : null;
+      r.early = (sh && !off && r.clockIn && r.clockOut) ? earlyOutMinutes(sh, d, r.clockIn.ts, r.clockOut.ts) : null;
+      r.noOut = !!(r.clockIn && !r.clockOut && d < now);
+      rows.push(r);
+    }
+    const [remarks] = await Promise.all([
+      getMyRemarks(worker.id, fromD, toD),
+      Promise.all(rows.filter(r => r.late > 0).map(async r => {
+        try{ const x = await db.collection('epx_late_exception').doc(lateKey(worker.id, r.date)).get(); r.excused = x.exists; }catch(e){}
+      }))
+    ]);
+    const lateOpen = rows.filter(r => r.late > 0 && !r.excused);
     const lateMins = lateOpen.reduce((a, r) => a + r.late, 0);
     const workedMins = rows.reduce((a, r) => a + (r.worked || 0), 0);
-    const noOut = rows.filter(r => r.clockIn && !r.clockOut && r.date < now).length;
+    const nAbsent = rows.filter(r => r.absent).length, nNoOut = rows.filter(r => r.noOut).length;
+    const nEarly = rows.filter(r => r.early > 0).length, nOff = rows.filter(r => r.off && r.clockIn).length;
+    const present = rows.filter(r => r.clockIn).length;
     const shortDay = d => new Date(d + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit' });
     // 24-hour times so a whole row fits on a phone without wrapping.
     const hhmm = ts => { const d = new Date(ts); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+    const chip = (txt, col, bg) => `<span style="display:inline-block;font-size:10.5px;font-weight:700;border-radius:6px;padding:2px 6px;margin:1px 2px 1px 0;color:${col};background:${bg};">${txt}</span>`;
+    const statusOf = r => {
+      if(r.absent) return chip('Absent', '#B42318', '#FDECEA');
+      const c = [];
+      if(r.off && r.clockIn) c.push(chip('Off-day work', '#6D28D9', '#EFE9FD'));
+      if(r.late > 0) c.push(r.excused ? `<span style="color:var(--muted);text-decoration:line-through;font-size:11px;">${fmtLate(r.late)}</span> ${chip('Excused', '#1F7A4D', '#E5F5EC')}` : chip('Late ' + fmtLate(r.late), '#B42318', '#FDECEA'));
+      if(r.early > 0) c.push(chip('Early out ' + fmtLate(r.early), '#A15C00', '#FDF1DE'));
+      if(r.noOut) c.push(chip('No clock-out', '#B42318', '#FDECEA'));
+      if(!c.length && r.late === 0) c.push('<span style="color:var(--green);font-weight:600;font-size:12px;">On time</span>');
+      return c.join('') || '<span style="color:var(--muted);">—</span>';
+    };
     const stat = (n, label, col) => `<div style="flex:1;min-width:70px;text-align:center;padding:8px 4px;border:1px solid var(--line);border-radius:10px;">
       <div style="font-family:'IBM Plex Mono',monospace;font-size:19px;font-weight:700;color:${col};">${n}</div>
       <div style="font-size:10px;color:var(--muted);line-height:1.3;">${label}</div></div>`;
+    const pill = (n, label, col) => n ? `<span style="display:inline-block;font-size:11.5px;font-weight:700;color:${col};border:1px solid currentColor;border-radius:999px;padding:2px 9px;margin:2px 4px 2px 0;">${n} ${label}</span>` : '';
     out.innerHTML = `
-      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
         ${stat(present, 'DAYS IN<br>HADIR', 'var(--ink)')}
         ${stat(lateOpen.length, 'TIMES LATE<br>KALI LEWAT', lateOpen.length ? 'var(--red)' : 'var(--green)')}
         ${stat(lateMins ? fmtLate(lateMins) : '0m', 'TOTAL LATE<br>JUMLAH LEWAT', lateMins ? 'var(--red)' : 'var(--green)')}
         ${stat(Math.floor(workedMins / 60) + 'h', 'HOURS<br>JAM', 'var(--ink)')}
       </div>
-      ${noOut ? `<div class="banner banner-warn" style="margin-bottom:10px;">${noOut} day${noOut === 1 ? '' : 's'} with no clock-out. Tell your supervisor. · ${noOut} hari tiada clock-out.</div>` : ''}
+      <div style="margin-bottom:10px;">${pill(nAbsent, 'absent · tidak hadir', '#B42318')}${pill(nNoOut, 'no clock-out', '#B42318')}${pill(nEarly, 'early out · balik awal', '#A15C00')}${pill(nOff, 'off-day work · kerja hari cuti', '#6D28D9')}</div>
       ${rows.length ? `<table class="logtable" style="width:100%;table-layout:fixed;font-size:12.5px;">
-        <thead><tr><th style="width:22%;">Date</th><th style="width:18%;">In</th><th style="width:18%;">Out</th><th style="width:15%;">Hrs</th><th style="width:27%;">Late</th></tr></thead>
-        <tbody>${rows.map(r => `<tr>
-          <td>${escapeHtml(shortDay(r.date))}${r.shiftStart ? `<div style="font-size:10px;color:var(--muted);">start ${escapeHtml(r.shiftStart)}</div>` : ''}</td>
+        <thead><tr><th style="width:20%;">Date</th><th style="width:15%;">In</th><th style="width:15%;">Out</th><th style="width:15%;">Hrs</th><th style="width:35%;">Status</th></tr></thead>
+        <tbody>${rows.map(r => {
+          const rm = remarks[r.date];
+          return `<tr data-ma-day="${r.date}" style="cursor:pointer;">
+          <td>${escapeHtml(shortDay(r.date))}${r.shiftStart ? `<div style="font-size:10px;color:var(--muted);">start ${escapeHtml(r.shiftStart)}</div>` : (r.off ? '<div style="font-size:10px;color:#6D28D9;">rest day</div>' : '')}</td>
           <td style="font-family:'IBM Plex Mono',monospace;">${r.clockIn ? hhmm(r.clockIn.ts) : '—'}</td>
-          <td style="font-family:'IBM Plex Mono',monospace;">${r.clockOut ? hhmm(r.clockOut.ts) : (r.date < now ? '<span style="color:var(--red);">none</span>' : '—')}</td>
+          <td style="font-family:'IBM Plex Mono',monospace;">${r.clockOut ? hhmm(r.clockOut.ts) : (r.noOut ? '<span style="color:var(--red);">none</span>' : '—')}</td>
           <td style="font-family:'IBM Plex Mono',monospace;">${r.worked != null ? Math.floor(r.worked / 60) + 'h' + String(r.worked % 60).padStart(2, '0') : '—'}</td>
-          <td>${r.late == null ? '<span style="color:var(--muted);">—</span>' : r.late === 0 ? '<span style="color:var(--green);font-weight:600;">On time</span>'
-            : r.excused ? `<span style="color:var(--muted);text-decoration:line-through;">${fmtLate(r.late)}</span> <span style="color:var(--green);font-weight:600;">Excused</span>`
-            : `<span style="color:var(--red);font-weight:700;">Late ${fmtLate(r.late)}</span>`}</td>
-        </tr>`).join('')}</tbody></table>`
+          <td>${statusOf(r)}</td></tr>
+          <tr class="ma-rm" data-ma-rm="${r.date}"><td colspan="5" style="padding:${rm ? '2px 10px 8px' : '0 10px'};border-top:none;">
+            ${rm ? `<div style="font-size:11.5px;color:#334155;">💬 ${escapeHtml(rm.text)}</div>` : ''}</td></tr>`; }).join('')}</tbody></table>`
         : `<div class="empty">No clock records this month. · Tiada rekod bulan ini.</div>`}
-      <div style="font-size:11px;color:var(--muted);margin-top:10px;line-height:1.5;">Late is counted from your shift start once past the grace period. An excused lateness is not counted. Something wrong? Speak to your supervisor.</div>`;
+      <div style="font-size:11px;color:var(--muted);margin-top:10px;line-height:1.5;">Tap a day to add a remark (e.g. why you were absent, late, left early or forgot to clock out). Your admin sees it with your attendance. · Tekan pada hari untuk tulis catatan.</div>`;
+    // Tap a day → remark box under it.
+    out.querySelectorAll('[data-ma-day]').forEach(tr => tr.onclick = () => {
+      const d = tr.dataset.maDay, cell = out.querySelector(`[data-ma-rm="${d}"] td`);
+      if(cell.querySelector('textarea')) return;
+      const cur = remarks[d] ? remarks[d].text : '';
+      cell.style.padding = '6px 10px 10px';
+      cell.innerHTML = `<textarea rows="2" maxlength="500" style="width:100%;font-size:13px;" placeholder="Remark for ${escapeHtml(shortDay(d))} · Catatan">${escapeHtml(cur)}</textarea>
+        <div style="display:flex;gap:6px;margin-top:6px;"><button class="btn btn-primary btn-sm" data-ma-save>Save remark</button><button class="btn btn-ghost btn-sm" data-ma-cancel>Cancel</button></div>`;
+      const ta = cell.querySelector('textarea'); ta.focus();
+      cell.querySelector('[data-ma-cancel]').onclick = () => renderMyAttendance(body, worker, onBack, ym);
+      cell.querySelector('[data-ma-save]').onclick = async function(){
+        this.disabled = true; this.textContent = 'Saving…';
+        try{ await saveAttRemark(worker, d, ta.value.trim()); renderMyAttendance(body, worker, onBack, ym); }
+        catch(e){ this.disabled = false; this.textContent = 'Save remark'; alert('Could not save: ' + (e.message || e)); }
+      };
+    });
+  }
+  // The worker's own remarks for a month, read by document id so only their
+  // own are fetched (one small read per day that has one is avoided by a
+  // single query on their id).
+  async function getMyRemarks(workerId, fromD, toD){
+    try{
+      const snap = await db.collection('epx_att_remark').where('workerId', '==', workerId).get();
+      const map = {}; snap.docs.forEach(d => { const x = d.data(); if(x.date >= fromD && x.date <= toD) map[x.date] = x; }); return map;
+    }catch(e){ return {}; }
   }
 
   async function renderMySubmissions(worker){
@@ -5570,7 +5654,7 @@
       <div id="lt-summary"></div>
       <div class="card" id="lt-list"><div class="empty">Choose a range and press Load.</div></div>`;
 
-    let rows = [], exceptions = {};
+    let rows = [], exceptions = {}, ltRemarks = {};
     // "2026-09-23" wraps and is hard to scan; "23 Sep" doesn't.
     function shortDay(d){
       const dt = new Date(d + 'T00:00:00');
@@ -5586,8 +5670,9 @@
       list.innerHTML = `<div class="empty">Loading…</div>`;
       let entries = [], cfg = {}, shifts = [], allW = [], ovByMonth = {};
       try{
-        [entries, shifts, cfg, allW, exceptions] = await Promise.all([
-          getLogBetweenCached(fromD, toD), getRosterShifts(), getRosterConfig(), getWorkers(), getLateExceptions()
+        [entries, shifts, cfg, allW, exceptions, ltRemarks] = await Promise.all([
+          getLogBetweenCached(fromD, toD), getRosterShifts(), getRosterConfig(), getWorkers(), getLateExceptions(),
+          getAttRemarksBetween(fromD, toD)
         ]);
         const months = [...new Set(entries.map(e=>String(e.date||'').slice(0,7)).filter(Boolean))];
         const loaded = await Promise.all(months.map(m=>getRosterOverrides(m)));
@@ -5654,7 +5739,7 @@
             ${shown.map(r=>`
               <tr>
                 <td class="c-date">${escapeHtml(shortDay(r.date))}</td>
-                <td class="c-name">${escapeHtml(r.name)}<div class="sub">${escapeHtml(r.shiftName)}</div></td>
+                <td class="c-name">${escapeHtml(r.name)}<div class="sub">${escapeHtml(r.shiftName)}</div>${(r.workerId && ltRemarks[lateKey(r.workerId, r.date)]) ? `<div style="font-size:11.5px;color:#334155;margin-top:3px;white-space:normal;">💬 <b>Worker:</b> ${escapeHtml(ltRemarks[lateKey(r.workerId, r.date)].text)}</div>` : ''}</td>
                 <td class="c-time">${escapeHtml(r.start)}<br><span style="color:var(--ink);font-weight:600;">${escapeHtml(r.inTime)}</span></td>
                 <td class="c-late"><span style="color:${r.ex ? 'var(--muted)' : 'var(--red)'};">${escapeHtml(fmtLate(r.late))}</span>
                   ${r.ex
@@ -6857,12 +6942,13 @@
   // shift that worker was actually scheduled for that day.
   async function exportCsv(rows, range){
     const grouped = groupEntriesByNameDate(rows);
-    let shifts = [], cfg = null, allW = [], ovByMonth = {}, jobRoles = [], lateEx = {};
+    let shifts = [], cfg = null, allW = [], ovByMonth = {}, jobRoles = [], lateEx = {}, attRemarks = {};
     try{
       [shifts, cfg, allW, jobRoles] = await Promise.all([
         getRosterShifts(), getRosterConfig(), getWorkers(), getJobRoles()
       ]);
       lateEx = await getLateExceptions();
+      if(range && range.from && range.to) attRemarks = await getAttRemarksBetween(range.from, range.to);
       const months = [...new Set(grouped.map(g=>String(g.date||'').slice(0,7)).filter(Boolean))];
       const loaded = await Promise.all(months.map(m=>getRosterOverrides(m)));
       months.forEach((m,i)=>{ ovByMonth = Object.assign(ovByMonth, loaded[i]); });
@@ -6906,7 +6992,7 @@
     const header = ['Name','Employment Type','Pay Term','Job Role','Date',
                     'Scheduled Shift','Scheduled Start','Clock In','Clock Out',
                     'Late (min)','On Time','Excused','Excuse Reason',
-                    'Hours','Minutes','Status','Flagged','Flag Reason'];
+                    'Hours','Minutes','Status','Flagged','Flag Reason','Early Out (min)','Worker Remark'];
     const lines = [header.join(',')];
 
     grouped
@@ -6945,10 +7031,12 @@
           '"'+String((lateMins > 0 && ex) ? (ex.reason||'') : '').replace(/"/g,'""')+'"',
           g.hours,
           g.minutes,
-          g.noRecord ? (isOff ? 'Rest day' : 'No clock in')
+          g.noRecord ? (isOff ? 'Rest day' : 'Absent (no clock in)')
             : (isOff && g.clockIn ? 'Worked on rest day' : g.status),
           g.flagged ? 'YES' : '',
-          '"'+g.flagReasons.join('; ').replace(/"/g,'""')+'"'
+          '"'+g.flagReasons.join('; ').replace(/"/g,'""')+'"',
+          (sh && !isOff && g.clockIn && g.clockOut) ? (earlyOutMinutes(sh, g.date, g.clockIn.ts, g.clockOut.ts) || '') : '',
+          '"'+String((g.workerId && attRemarks[lateKey(g.workerId, g.date)]) ? attRemarks[lateKey(g.workerId, g.date)].text : '').replace(/"/g,'""').replace(/\r?\n/g,' ')+'"'
         ].join(',');
         lines.push(line);
       });
