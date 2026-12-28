@@ -707,7 +707,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-28b';
+  const APP_BUILD = '2026-12-28c';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -5895,7 +5895,12 @@
     t.innerHTML = 'Advance' + (n ? ` <span style="background:var(--red);color:#fff;border-radius:9px;padding:1px 6px;font-size:10px;font-weight:700;">${n}</span>` : '');
   }
   async function paintAdvanceDot(){
-    try{ setAdvanceDot((await db.collection(ADVANCE_COLLECTION).where('status', '==', 'pending').get()).size); }catch(e){}
+    // Waiting for a decision, plus approved and waiting to be paid.
+    try{
+      const c = db.collection(ADVANCE_COLLECTION);
+      const [p, u] = await Promise.all([c.where('status', '==', 'pending').get(), c.where('status', '==', 'approved').where('paidPv', '==', null).get()]);
+      setAdvanceDot(p.size + u.size);
+    }catch(e){}
   }
   async function renderAdvanceAdmin(){
     const el = document.getElementById('view-advance'); if(!el) return;
@@ -5904,11 +5909,12 @@
           <div class="toggle-opt" id="av-tab-req">📝 Requests</div>
           <div class="toggle-opt" id="av-tab-pay">💵 Advance Pay</div></div></div>
       <div id="av-pay-panel" style="display:none;">
-        <div class="card"><h3>Advance Pay</h3>
-          <div class="help">Approved advances that are not paid yet. Generate a voucher to print and sign; those advances are then locked and marked as paid.</div>
+        <div class="card" id="ap-unpaid"></div>
+        <div class="card" id="ap-card"><h3>Make a voucher</h3>
+          <div class="help">Choose all workers or one worker. Generate a voucher to print and sign; those advances are then locked and marked as paid.</div>
           <div class="field"><label>Worker</label><select id="ap-worker" style="width:100%;padding:12px 14px;border-radius:10px;border:1.5px solid var(--line);font-family:'Inter',sans-serif;font-size:14px;"></select></div>
-          <div class="row2"><div class="field"><label>From date</label><input type="date" id="ap-from"></div>
-            <div class="field"><label>To date</label><input type="date" id="ap-to"></div></div>
+          <div class="row2"><div class="field" style="min-width:0;"><label>From date</label><input type="date" id="ap-from" style="min-width:0;padding-left:8px;padding-right:6px;"></div>
+            <div class="field" style="min-width:0;"><label>To date</label><input type="date" id="ap-to" style="min-width:0;padding-left:8px;padding-right:6px;"></div></div>
           <div id="ap-out"><div class="empty">Loading…</div></div></div>
         <div class="card"><h3>Advance Pay Vouchers</h3>
           <div class="field" style="margin-bottom:10px;"><input type="text" id="ap-search" placeholder="Search by worker name or PV number…"></div>
@@ -5942,9 +5948,11 @@
         const snaps = all ? [await col().get()] : await Promise.all([col().where('status', '==', 'pending').get(), col().where('status', '==', 'approved').where('paidPv', '==', null).get(), col().where('submittedAt', '>=', since).get()]);
         const by = {}; snaps.forEach(s => s.docs.forEach(d => { by[d.id] = Object.assign({}, d.data(), { id: d.id }); }));
         rows = Object.values(by).sort((a, b) => String(b.submittedAt).localeCompare(String(a.submittedAt)));
-        setAdvanceDot(rows.filter(r => r.status === 'pending').length);
+        const nPend = rows.filter(r => r.status === 'pending').length;
+        setAdvanceDot(nPend + rows.filter(r => stateOf(r) === 'unpaid').length);
+        document.getElementById('av-tab-req').innerHTML = '📝 Requests' + (nPend ? ' (' + nPend + ')' : '');
         document.getElementById('av-tab-pay').innerHTML = '💵 Advance Pay' + (n => n ? ' (' + n + ')' : '')(rows.filter(r => stateOf(r) === 'unpaid').length);
-        draw(); payFilters(); drawPay();
+        draw(); payFilters(); drawPay(); drawUnpaidAdvances();
       }catch(e){
         console.error('advance load failed:', e);
         $v('av-list').innerHTML = `<div class="banner banner-err">${advDenied(e) ? `Firebase is blocking this list. The rules need to allow <b>${ADVANCE_COLLECTION}</b>.` : 'Could not load the requests. Check the connection and open this tab again.'}</div>`;
@@ -6052,6 +6060,27 @@
       $v('ap-worker').value = who[cur] ? cur : '';
       if(!payTouched){ $v('ap-from').value = list.length ? askedOn(list[0]) : myToday(); $v('ap-to').value = myToday(); }
     }
+    // One line per worker with approved, unpaid advances, the same as the
+    // unpaid card on Outsource Pay. Pay these fills the form below it.
+    function drawUnpaidAdvances(){
+      const box = $v('ap-unpaid'), list = unpaidRows(), m = {}, dm = d => d.slice(8, 10) + '/' + d.slice(5, 7);
+      list.forEach(r => { (m[r.workerId] = m[r.workerId] || { id: r.workerId, name: r.name, rows: [] }).rows.push(r); });
+      const waited = e => Math.max(...e.rows.map(r => r.reviewedAt ? daysBetweenStr(myDateOf(r.reviewedAt), myToday()) : 0));
+      // Longest wait first.
+      const people = Object.values(m).map(e => Object.assign(e, { wait: waited(e) })).sort((a, b) => b.wait - a.wait || String(a.name).localeCompare(String(b.name)));
+      box.innerHTML = `<h3>${people.length ? '💰 ' : ''}Approved advances to pay</h3>` + (!people.length ? '<div style="color:var(--green);font-weight:600;">✓ Every approved advance is on a voucher.</div>' : `
+        <div class="help">${people.length} worker${people.length === 1 ? '' : 's'} &middot; ${list.length} advance${list.length === 1 ? '' : 's'} &middot; ${advRm(sum(list))}. Tap <b>Pay these</b> to fill the form below, then check and generate the PV.</div>
+        ${people.map(e => `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 0;border-top:1px solid var(--line);">
+          <div style="min-width:0;"><div style="font-weight:600;">${escapeHtml(e.name)} ${e.wait > 0 ? `<span style="font-size:10.5px;font-weight:700;color:#fff;background:var(--red);padding:1px 7px;border-radius:9px;white-space:nowrap;">waiting ${e.wait} day${e.wait === 1 ? '' : 's'}</span>` : '<span style="font-size:10.5px;color:var(--muted);font-weight:400;">approved today</span>'}</div>
+            <div style="font-size:11.5px;color:var(--muted);overflow-wrap:anywhere;">${e.rows.length} advance${e.rows.length === 1 ? '' : 's'} &middot; <b style="color:var(--ink);">${advRm(sum(e.rows))}</b> &middot; ${e.rows.map(r => dm(askedOn(r)) + (e.rows.length > 1 ? ' ' + advRm(r.amount) : '') + (r.reason ? ' ' + escapeHtml(r.reason.length > 60 ? r.reason.slice(0, 60) + '…' : r.reason) : '')).join(', ')}</div></div>
+          <button class="btn btn-sm" data-ap-fill="${escapeHtml(e.id)}" style="width:auto;white-space:nowrap;">Pay these</button></div>`).join('')}`);
+      box.querySelectorAll('[data-ap-fill]').forEach(b => b.onclick = () => {
+        const mine = unpaidRows().filter(r => r.workerId === b.dataset.apFill); if(!mine.length) return;
+        payTouched = true; $v('ap-worker').value = b.dataset.apFill;
+        $v('ap-from').value = askedOn(mine[0]); $v('ap-to').value = askedOn(mine[mine.length - 1]);
+        drawPay(); $v('ap-card').scrollIntoView({ behavior:'smooth', block:'start' });
+      });
+    }
     function payRows(){
       const w = $v('ap-worker').value, f = $v('ap-from').value, t = $v('ap-to').value;
       return unpaidRows().filter(r => (!w || r.workerId === w) && (!f || askedOn(r) >= f) && (!t || askedOn(r) <= t));
@@ -6090,7 +6119,7 @@
           docs.forEach((d, i) => tx.set(col().doc(list[i].id), Object.assign({}, d.data(), { paidPv: no, paidAt: v.generatedAt })));
           return v;
         });
-        _pvCache = null; pvs = null;
+        _pvCache = null; pvs = null; payTouched = false;
         await logAudit('generate_pv', 'pv', pv.pvNumber, `Generated ${pv.pvNumber} (Advance) — ${pv.label}, ${advRm(pv.totalPay)}`);
         await load(); await drawPvs();
         await uiNote(`${pv.pvNumber} generated. Total ${advRm(pv.totalPay)}. These advances are now marked as paid.`);
