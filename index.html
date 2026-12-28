@@ -707,7 +707,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-22e';
+  const APP_BUILD = '2026-12-28b';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -2239,6 +2239,86 @@
     }
 
   // =========================================================
+  // ADVANCE REQUEST
+  // =========================================================
+  // The worker asks for an amount; an admin approves or rejects it. Above
+  // ADVANCE_REASON_ABOVE a reason must be given. Nothing here pays anyone.
+  const ADVANCE_COLLECTION = 'epx_advance';
+  const ADVANCE_REASON_ABOVE = 200;
+  const advRm = n => 'RM' + (Number(n) || 0).toLocaleString('en-MY', { minimumFractionDigits:2, maximumFractionDigits:2 });
+  const advDay = iso => { try{ return new Date(iso).toLocaleDateString('en-GB', { day:'numeric', month:'short', year:'numeric', timeZone:'Asia/Kuala_Lumpur' }); }catch(e){ return ''; } };
+  const advTime = iso => { try{ return new Date(iso).toLocaleTimeString('en-GB', { hour:'2-digit', minute:'2-digit', timeZone:'Asia/Kuala_Lumpur' }); }catch(e){ return ''; } };
+  const advMonth = iso => cpvMonthOf(iso);
+  const advDenied = e => !!(e && (e.code === 'permission-denied' || /insufficient permissions/i.test(e.message || '')));
+  const ADV_STATUS = { pending: ['Pending · Menunggu', 'var(--amber-dark)'], approved: ['Approved · Diluluskan', 'var(--green)'], rejected: ['Rejected · Ditolak', 'var(--red)'] };
+  async function advanceListHtml(worker){
+    try{
+      const snap = await db.collection(ADVANCE_COLLECTION).where('workerId', '==', worker.id).get();
+      const mine = snap.docs.map(d => d.data()).sort((a, b) => String(b.submittedAt).localeCompare(String(a.submittedAt)));
+      if(!mine.length) return '<div style="font-size:12.5px;color:var(--muted);">No advance requests yet. · Tiada permohonan lagi.</div>';
+      return mine.slice(0, 10).map(r => { const st = ADV_STATUS[r.status] || ADV_STATUS.pending; return `
+        <div style="padding:10px 12px;border:1px solid var(--line);border-radius:10px;margin-bottom:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <span style="font-size:15px;font-weight:700;color:var(--ink);">${advRm(r.amount)}</span>
+            <span style="font-size:11px;font-weight:700;color:${st[1]};">${st[0]}</span></div>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:3px;">Asked on ${advDay(r.submittedAt)}</div>
+          ${r.reason ? `<div style="font-size:12px;color:var(--ink);margin-top:3px;overflow-wrap:anywhere;">${escapeHtml(r.reason)}</div>` : ''}
+          ${r.reviewRemark ? `<div style="font-size:11.5px;color:var(--red);margin-top:4px;overflow-wrap:anywhere;">💬 ${escapeHtml(r.reviewRemark)}</div>` : ''}
+          ${r.status === 'approved' ? `<div style="font-size:10.5px;font-weight:700;margin-top:5px;color:${r.paidPv ? 'var(--green)' : 'var(--amber-dark)'};">${r.paidPv ? '✓ PAID · Sudah dibayar' : '⏳ Awaiting payment · Menunggu bayaran'}</div>` : ''}
+        </div>`; }).join('');
+    }catch(e){ console.error('advance list failed:', e); return '<div style="font-size:12.5px;color:var(--red);">Could not load your past requests. Try again shortly.</div>'; }
+  }
+  function renderAdvanceForm(body, worker, onBack){
+    const mineBox = html => `<div style="margin-top:24px;">
+        <div style="font-size:12.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.4px;margin-bottom:10px;">My advance requests</div>
+        <div id="ad-mine">${html}</div></div>`;
+    body.innerHTML = `
+      <a class="backlink" href="#" id="ad-back">&lsaquo; Back</a>
+      <div class="field" style="margin-top:12px;"><label>Logged in as</label>
+        <div style="padding:12px 14px;border:1.5px solid var(--line);border-radius:10px;font-weight:600;color:var(--ink);background:#F7F8FB;">${escapeHtml(worker.name)}</div></div>
+      <div class="field"><label>Advance amount (RM) · Jumlah pendahuluan</label>
+        <input type="number" id="ad-amount" inputmode="decimal" min="0.01" step="0.01" placeholder="0.00"></div>
+      <div class="field"><label id="ad-reason-label"></label>
+        <textarea id="ad-reason" rows="3" maxlength="500" style="width:100%;font-family:'Inter',sans-serif;font-size:16px;padding:12px;border-radius:10px;border:1.5px solid var(--line);resize:vertical;box-sizing:border-box;" placeholder="What the advance is for · Tujuan pendahuluan"></textarea></div>
+      <button class="btn btn-primary" id="ad-submit">Submit for Approval · Hantar</button>
+      <div id="ad-msg" style="margin-top:10px;font-size:13px;color:var(--red);"></div>
+      ${mineBox('Loading…')}`;
+    const $a = id => document.getElementById(id);
+    const back = e => { e.preventDefault(); onBack(); };
+    $a('ad-back').onclick = back;
+    const amountOf = () => { const v = $a('ad-amount').value.trim(); return /^\d+(\.\d{1,2})?$/.test(v) ? Number(v) : NaN; };
+    const label = () => { const must = amountOf() > ADVANCE_REASON_ABOVE;
+      $a('ad-reason-label').innerHTML = must ? '<span style="color:var(--red);">Reason (required) · Sebab (wajib)</span>'
+        : `Reason (required above RM${ADVANCE_REASON_ABOVE}) · Sebab (wajib jika lebih RM${ADVANCE_REASON_ABOVE})`; };
+    $a('ad-amount').oninput = () => { label(); $a('ad-msg').textContent = ''; };
+    label();
+    advanceListHtml(worker).then(h => { const m = $a('ad-mine'); if(m) m.innerHTML = h; });
+    $a('ad-submit').onclick = async function(){
+      const msg = $a('ad-msg'), amount = amountOf(), reason = $a('ad-reason').value.trim();
+      if(!(amount > 0)){ msg.textContent = 'Fill in the amount, for example 150 or 150.50. · Sila isi jumlah.'; return; }
+      if(amount > ADVANCE_REASON_ABOVE && !reason){ msg.textContent = `Please give a reason for an advance above RM${ADVANCE_REASON_ABOVE}. · Sila beri sebab untuk pendahuluan lebih RM${ADVANCE_REASON_ABOVE}.`; $a('ad-reason').focus(); return; }
+      this.disabled = true; this.textContent = 'Submitting…'; msg.textContent = '';
+      const id = uid();
+      try{
+        await db.collection(ADVANCE_COLLECTION).doc(id).set({ id, workerId: worker.id, name: worker.name, amount, reason,
+          status: 'pending', submittedAt: new Date().toISOString(), reviewedAt: null, reviewedBy: null, reviewRemark: null, paidPv: null });
+      }catch(e){
+        console.error('advance submit failed:', e);
+        this.disabled = false; this.textContent = 'Submit for Approval · Hantar';
+        msg.textContent = advDenied(e) ? 'Advance requests are not switched on yet. Please tell your admin.' : 'Could not submit. Check your connection and try again. · Gagal dihantar. Cuba lagi.';
+        return;
+      }
+      const mine = await advanceListHtml(worker);
+      body.innerHTML = `<a class="backlink" href="#" id="ad-back">&lsaquo; Back</a>
+        <div class="confirm"><div class="mark">&#10003;</div><h2>Submitted</h2>
+          <div class="ts">${escapeHtml(worker.name)} &middot; ${advRm(amount)}</div>
+          <div style="margin-top:14px;font-size:12.5px;color:var(--muted);">Waiting for admin approval. · Menunggu kelulusan admin.</div></div>
+        ${mineBox(mine)}`;
+      $a('ad-back').onclick = back;
+    };
+  }
+
+  // =========================================================
   // OUTSOURCE REQUEST (worker-facing, no GPS/date-token needed)
   // =========================================================
   async function renderOutsourceSubmit(){
@@ -2437,6 +2517,7 @@
           <div style="display:flex;flex-direction:column;gap:10px;margin-top:6px;">
             ${canClock ? `<button class="btn btn-primary" id="menu-clock" style="width:100%;padding:16px;font-size:15px;">🕐 Clock In / Clock Out</button>` : ''}
             ${canOutsource ? `<button class="btn btn-ghost" id="menu-outsource" style="width:100%;padding:16px;font-size:15px;">📝 Outsource Request</button>` : ''}
+            <button class="btn btn-ghost" id="menu-advance" style="width:100%;padding:16px;font-size:15px;">💵 Advance Request · Mohon Pendahuluan</button>
             ${worker.onRoster ? `<button class="btn btn-ghost" id="menu-shift" style="width:100%;padding:16px;font-size:15px;">📅 My Shifts</button>` : ''}
             ${canClock ? `<button class="btn btn-ghost" id="menu-myatt" style="width:100%;padding:16px;font-size:15px;">🗓️ My Attendance · Kehadiran Saya</button>` : ''}
           </div>
@@ -2449,6 +2530,7 @@
         // Opened in place — the worker is already authenticated, so sending
         // them to #outsource just to log in again would be pointless friction.
         if(oBtn) oBtn.onclick = ()=> renderOutsourceForm(body, worker, ()=> showWorkerMenu(worker));
+        document.getElementById('menu-advance').onclick = ()=> renderAdvanceForm(body, worker, ()=> showWorkerMenu(worker));
         const sBtn = document.getElementById('menu-shift');
         if(sBtn) sBtn.onclick = ()=> renderWorkerRoster(body, worker, ()=> showWorkerMenu(worker));
         const aBtn = document.getElementById('menu-myatt');
@@ -2681,6 +2763,7 @@
     { key:'log',          label:'Clock Log' },
     { key:'lateness',     label:'Lateness' },
     { key:'outsource',    label:'Outsource Log' },
+    { key:'advance',      label:'Advance' },
     { key:'basepay',      label:'Base Pay' },
     { key:'outsourcepay', label:'Outsource Pay' },
     { key:'cashpv',       label:'Cash PV' },
@@ -2851,6 +2934,7 @@
         if(t.dataset.view === 'workers') renderWorkerIds();
         if(t.dataset.view === 'lateness') renderLateness();
         if(t.dataset.view === 'outsource') renderOutsourceAdmin();
+        if(t.dataset.view === 'advance') renderAdvanceAdmin();
         if(t.dataset.view === 'basepay') renderBasePay();
         if(t.dataset.view === 'outsourcepay') renderOutsourcePay();
         if(t.dataset.view === 'cashpv') renderCashPv();
@@ -2870,6 +2954,7 @@
       if(v === 'kiosk') await renderKiosk(); else first.onclick();
     }
     if(CURRENT_ADMIN.tabs.includes('setup')) renderSetup();
+    if(CURRENT_ADMIN.tabs.includes('advance')) paintAdvanceDot();
     // Red counts on Base Pay / Outsource Pay for overdue unpaid days.
     if(CURRENT_ADMIN.tabs.includes('basepay') || CURRENT_ADMIN.tabs.includes('outsourcepay'))
       getUnpaid().then(paintUnpaidDots).catch(() => {});
@@ -4944,7 +5029,7 @@
       // with no way to reach them.
       const PV_PAGE = 50;
       const query = document.getElementById('rp-pv-search').value.trim().toLowerCase();
-      let pvs = (await getPvRecordsCached()).filter(pv => pv.type !== 'outsource');
+      let pvs = (await getPvRecordsCached()).filter(pv => pv.type !== 'outsource' && pv.type !== 'advance');
       if(query) pvs = pvs.filter(pv => pv.rows.some(r => r.name.toLowerCase().includes(query)));
       const box = document.getElementById('rp-pv-list');
       if(pvs.length === 0){ box.innerHTML = `<div class="empty">${query ? 'No vouchers match that name.' : 'No base pay vouchers generated yet.'}</div>`; return; }
@@ -5802,6 +5887,257 @@
     document.getElementById('lt-name').oninput = () => { if(rows.length) draw(); };
     document.getElementById('lt-filter').onchange = () => { if(rows.length) draw(); };
     load();
+  }
+
+  // ---------- Advance tab ----------
+  function setAdvanceDot(n){
+    const t = document.querySelector('.tab[data-view="advance"]'); if(!t) return;
+    t.innerHTML = 'Advance' + (n ? ` <span style="background:var(--red);color:#fff;border-radius:9px;padding:1px 6px;font-size:10px;font-weight:700;">${n}</span>` : '');
+  }
+  async function paintAdvanceDot(){
+    try{ setAdvanceDot((await db.collection(ADVANCE_COLLECTION).where('status', '==', 'pending').get()).size); }catch(e){}
+  }
+  async function renderAdvanceAdmin(){
+    const el = document.getElementById('view-advance'); if(!el) return;
+    const cfg = await getConfig();
+    el.innerHTML = `<div class="card"><div class="toggle-group">
+          <div class="toggle-opt" id="av-tab-req">📝 Requests</div>
+          <div class="toggle-opt" id="av-tab-pay">💵 Advance Pay</div></div></div>
+      <div id="av-pay-panel" style="display:none;">
+        <div class="card"><h3>Advance Pay</h3>
+          <div class="help">Approved advances that are not paid yet. Generate a voucher to print and sign; those advances are then locked and marked as paid.</div>
+          <div class="field"><label>Worker</label><select id="ap-worker" style="width:100%;padding:12px 14px;border-radius:10px;border:1.5px solid var(--line);font-family:'Inter',sans-serif;font-size:14px;"></select></div>
+          <div class="row2"><div class="field"><label>From date</label><input type="date" id="ap-from"></div>
+            <div class="field"><label>To date</label><input type="date" id="ap-to"></div></div>
+          <div id="ap-out"><div class="empty">Loading…</div></div></div>
+        <div class="card"><h3>Advance Pay Vouchers</h3>
+          <div class="field" style="margin-bottom:10px;"><input type="text" id="ap-search" placeholder="Search by worker name or PV number…"></div>
+          <div id="ap-pvs"><div class="empty">Loading…</div></div></div>
+      </div>
+      <div class="card" id="av-req-panel">
+        <h3>Advance requests</h3>
+        <div class="help">Sent by workers from their own login. A reason is required above RM${ADVANCE_REASON_ABOVE}. Once approved, a request moves to Advance Pay, where you make the voucher.</div>
+        <div class="log-controls" style="flex-wrap:wrap;gap:10px;">
+          <div class="field" style="margin:0;min-width:130px;"><label style="font-size:11px;">Status</label>
+            <select id="av-status"><option value="pending">Pending</option><option value="unpaid">Approved, not paid</option><option value="paid">Paid</option><option value="rejected">Rejected</option><option value="all">All</option></select></div>
+          <div class="field" style="margin:0;min-width:160px;"><label style="font-size:11px;">Name</label><input type="text" id="av-name" placeholder="Search name…"></div>
+          <div class="field" style="margin:0;min-width:130px;"><label style="font-size:11px;">From date</label><input type="date" id="av-from"></div>
+          <div class="field" style="margin:0;min-width:130px;"><label style="font-size:11px;">To date</label><input type="date" id="av-to"></div>
+          <button class="btn btn-ghost btn-sm" id="av-clear" style="align-self:flex-end;">Clear filters</button>
+        </div>
+        <div id="av-list"><div class="empty">Loading…</div></div></div>`;
+    const $v = id => document.getElementById(id);
+    let rows = [], all = false, shown = [], pvs = null;
+    // pending, unpaid (approved, no voucher yet), paid or rejected
+    const stateOf = r => r.status === 'approved' ? (r.paidPv ? 'paid' : 'unpaid') : r.status;
+    const STATE = { pending:['Pending','var(--amber-dark)'], unpaid:['Approved, not paid','var(--green)'], paid:['Paid','var(--green)'], rejected:['Rejected','var(--red)'] };
+    const askedOn = r => r.submittedAt ? myDateOf(r.submittedAt) : '';
+    const sum = list => list.reduce((a, r) => a + Math.round((Number(r.amount) || 0) * 100), 0) / 100;
+    const col = () => db.collection(ADVANCE_COLLECTION);
+    // Everything still pending or approved but unpaid, however old, plus the
+    // last 90 days.
+    async function load(){
+      try{
+        const since = new Date(Date.now() - 90 * 864e5).toISOString();
+        const snaps = all ? [await col().get()] : await Promise.all([col().where('status', '==', 'pending').get(), col().where('status', '==', 'approved').where('paidPv', '==', null).get(), col().where('submittedAt', '>=', since).get()]);
+        const by = {}; snaps.forEach(s => s.docs.forEach(d => { by[d.id] = Object.assign({}, d.data(), { id: d.id }); }));
+        rows = Object.values(by).sort((a, b) => String(b.submittedAt).localeCompare(String(a.submittedAt)));
+        setAdvanceDot(rows.filter(r => r.status === 'pending').length);
+        document.getElementById('av-tab-pay').innerHTML = '💵 Advance Pay' + (n => n ? ' (' + n + ')' : '')(rows.filter(r => stateOf(r) === 'unpaid').length);
+        draw(); payFilters(); drawPay();
+      }catch(e){
+        console.error('advance load failed:', e);
+        $v('av-list').innerHTML = `<div class="banner banner-err">${advDenied(e) ? `Firebase is blocking this list. The rules need to allow <b>${ADVANCE_COLLECTION}</b>.` : 'Could not load the requests. Check the connection and open this tab again.'}</div>`;
+      }
+    }
+    // Decided inside a transaction, so two admins can't both decide one
+    // request and a stale screen can't undo a newer decision.
+    async function decide(r, from, change, action, text){
+      try{
+        const ok = await db.runTransaction(async tx => {
+          const ref = col().doc(r.id), d = await tx.get(ref);
+          if(!d.exists || d.data().status !== from || d.data().paidPv) return false;
+          tx.set(ref, Object.assign({}, d.data(), change)); return true;
+        });
+        if(ok) await logAudit(action, 'advance', r.id, text); else await uiNote('Someone else already changed this request. The list has been refreshed.');
+      }catch(e){ console.error(action + ' failed:', e); await uiNote('Could not save. Check the connection and try again.'); }
+      await load();
+    }
+    const who = () => CURRENT_ADMIN.isOwner ? 'Owner' : CURRENT_ADMIN.name;
+    function draw(){
+      const st = $v('av-status').value, q = $v('av-name').value.trim().toLowerCase(), f = $v('av-from').value, t = $v('av-to').value;
+      const show = rows.filter(r => { const d = r.submittedAt ? myDateOf(r.submittedAt) : '';
+        return (st === 'all' || stateOf(r) === st) && (!q || String(r.name || '').toLowerCase().includes(q)) && (!f || d >= f) && (!t || d <= t); });
+      const total = sum(show); shown = show;
+      // What else this worker has asked for in the same month.
+      const others = r => rows.filter(o => o.id !== r.id && o.workerId === r.workerId && o.status !== 'rejected' && advMonth(o.submittedAt) === advMonth(r.submittedAt));
+      $v('av-list').innerHTML = `${show.length ? `<div style="font-size:13px;margin:10px 0;"><b>${show.length}</b> request${show.length === 1 ? '' : 's'} &middot; total <b>${advRm(total)}</b></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;"><button class="btn btn-ghost btn-sm" id="av-csv">⬇ Excel (CSV)</button><button class="btn btn-ghost btn-sm" id="av-pdf">⬇ PDF / Print</button></div>
+        <div style="overflow-x:auto;"><table class="logtable"><thead><tr><th>Date</th><th>Name</th><th>Amount</th><th>Reason</th><th>Status</th></tr></thead><tbody>${show.map(r => { const o = others(r); return `<tr>
+          <td class="mono">${advDay(r.submittedAt)}<br><span style="font-size:10.5px;color:var(--muted);">${advTime(r.submittedAt)}</span></td>
+          <td>${escapeHtml(r.name)}</td>
+          <td class="mono" style="font-weight:700;white-space:nowrap;">${advRm(r.amount)}</td>
+          <td style="overflow-wrap:anywhere;min-width:90px;">${r.reason ? escapeHtml(r.reason) : '<span style="color:var(--muted);">None given</span>'}${
+            r.reviewRemark ? `<div style="font-size:11px;color:var(--red);">💬 ${escapeHtml(r.reviewRemark)}</div>` : ''}${
+            o.length ? `<div style="font-size:11px;font-weight:600;color:var(--amber-dark);margin-top:3px;">Also this month: ${o.map(x => advRm(x.amount) + ' ' + x.status).join(', ')}</div>` : ''}</td>
+          <td><span style="text-transform:uppercase;font-size:10px;font-weight:700;color:${STATE[stateOf(r)][1]};">${STATE[stateOf(r)][0]}</span>${r.paidPv ? `<br><span style="font-size:10.5px;color:var(--muted);">${escapeHtml(r.paidPv)}</span>` : ''}${
+            r.reviewedBy ? `<br><span style="font-size:10.5px;color:var(--muted);">${escapeHtml(r.reviewedBy)}, ${advDay(r.reviewedAt)}</span>` : ''}
+          <div style="margin-top:6px;">${r.status === 'pending' ? `<div style="display:flex;flex-direction:column;gap:6px;max-width:92px;"><button class="btn btn-primary btn-sm" data-av-ok="${escapeHtml(r.id)}">Approve</button><button class="btn btn-ghost btn-sm" data-av-no="${escapeHtml(r.id)}">Reject</button></div>`
+            : r.paidPv ? '<span style="font-size:10px;color:var(--muted);">Locked (paid)</span>' : `<button class="btn btn-ghost btn-sm" data-av-undo="${escapeHtml(r.id)}">Undo &rarr; Pending</button>`}</div></td></tr>`; }).join('')}</tbody></table></div>`
+        : '<div class="empty">No advance requests match this view.</div>'}
+        ${all ? '' : '<div class="help" style="margin-top:10px;">Showing all pending and unpaid requests, and the last 90 days. <a href="#" id="av-all" style="color:var(--ink);font-weight:600;">Load full history</a></div>'}`;
+      if(show.length){ $v('av-csv').onclick = downloadCsvSummary; $v('av-pdf').onclick = printSummary; }
+      const al = $v('av-all'); if(al) al.onclick = e => { e.preventDefault(); all = true; load(); };
+      const on = (k, fn) => $v('av-list').querySelectorAll(`[data-av-${k}]`).forEach(b => b.onclick = async () => {
+        const r = rows.find(x => x.id === b.getAttribute('data-av-' + k)); if(!r || b.disabled) return;
+        b.disabled = true; await fn(r); b.disabled = false; });
+      on('ok', async r => { if(!await uiConfirm(`Approve ${advRm(r.amount)} advance for ${r.name}?${r.reason ? '\n\nReason: ' + r.reason : ''}`)) return;
+        await decide(r, 'pending', { status:'approved', reviewedAt: new Date().toISOString(), reviewedBy: who(), reviewRemark: null }, 'approve_advance', `Approved ${advRm(r.amount)} advance for ${r.name}`); });
+      on('no', async r => { const why = await uiAsk(`Reject ${advRm(r.amount)} advance for ${r.name}?\n\nGive a reason. The worker will see it.`); if(why === null) return;
+        await decide(r, 'pending', { status:'rejected', reviewedAt: new Date().toISOString(), reviewedBy: who(), reviewRemark: why }, 'reject_advance', `Rejected ${advRm(r.amount)} advance for ${r.name} — ${why}`); });
+      on('undo', async r => { if(!await uiConfirm(`Send this ${r.status} request from ${r.name} (${advRm(r.amount)}) back to Pending?`)) return;
+        await decide(r, r.status, { status:'pending', reviewedAt: null, reviewedBy: null, reviewRemark: null }, 'undo_advance', `Reverted ${r.status} → pending: ${advRm(r.amount)} advance for ${r.name}`); });
+    }
+    // ---- Summary of whatever the filters show ----
+    function filterText(){
+      const sel = $v('av-status'), f = $v('av-from').value, t = $v('av-to').value, q = $v('av-name').value.trim();
+      const dmy = d => d.split('-').reverse().join('/');
+      return ['Status: ' + sel.options[sel.selectedIndex].text, f || t ? 'Date: ' + (f ? dmy(f) : 'start') + ' to ' + (t ? dmy(t) : dmy(myToday())) : 'Date: all shown', q ? 'Name: ' + q : ''].filter(Boolean).join(' · ');
+    }
+    function byWorker(list){
+      const m = {}; list.forEach(r => { const k = r.workerId || r.name; (m[k] = m[k] || { name: r.name, list: [] }).list.push(r); });
+      const part = (l, st) => sum(l.filter(r => stateOf(r) === st));
+      return Object.values(m).sort((a, b) => String(a.name).localeCompare(String(b.name)))
+        .map(x => ({ name: x.name, n: x.list.length, pending: part(x.list, 'pending'), unpaid: part(x.list, 'unpaid'), paid: part(x.list, 'paid'), rejected: part(x.list, 'rejected'), total: sum(x.list) }));
+    }
+    const SUM_COLS = [['pending','Pending'],['unpaid','Approved, not paid'],['paid','Paid'],['rejected','Rejected'],['total','Total']];
+    function downloadCsvSummary(){
+      // Quoted, and a leading = + - @ made harmless, since reasons are typed by workers.
+      const c = v => { let t = String(v == null ? '' : v); if(typeof v !== 'number' && /^[=+\-@\t]/.test(t)) t = "'" + t; return '"' + t.replace(/"/g, '""') + '"'; };
+      const people = byWorker(shown), L = [['Advance summary'], [filterText()], [], ['Worker','Requests'].concat(SUM_COLS.map(x => x[1] + ' (RM)'))];
+      people.forEach(p => L.push([p.name, p.n].concat(SUM_COLS.map(x => p[x[0]].toFixed(2)))));
+      L.push(['TOTAL', shown.length].concat(SUM_COLS.map(x => (Math.round(people.reduce((a, p) => a + p[x[0]], 0) * 100) / 100).toFixed(2))), [],
+        ['Date','Time','Name','Amount (RM)','Reason','Status','Decided by','Decided on','PV number','Reject reason']);
+      shown.forEach(r => L.push([askedOn(r), advTime(r.submittedAt), r.name, (Number(r.amount) || 0).toFixed(2), r.reason || '', STATE[stateOf(r)][0], r.reviewedBy || '', r.reviewedAt ? myDateOf(r.reviewedAt) : '', r.paidPv || '', r.reviewRemark || '']));
+      const url = URL.createObjectURL(new Blob(['\ufeff' + L.map(x => x.map(c).join(',')).join('\r\n')], { type:'text/csv;charset=utf-8;' }));
+      const a = document.createElement('a'); a.href = url; a.download = 'advance_summary_' + myToday() + '.csv';
+      document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    const page = (title, meta, inner) => `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${title}</title><style>
+        body{font-family:Arial,Helvetica,sans-serif;padding:32px;color:#14213D;max-width:900px;margin:0 auto;} h1{font-size:20px;margin:0 0 4px;} h2{font-size:14px;margin:24px 0 0;}
+        .meta{color:#67708A;font-size:12.5px;margin-bottom:16px;} table{width:100%;border-collapse:collapse;margin-top:8px;}
+        th,td{padding:8px 9px;border-bottom:1px solid #DCE1EA;font-size:12px;text-align:left;vertical-align:top;overflow-wrap:anywhere;} tr{break-inside:avoid;}
+        th{background:#F7F8FB;font-size:10.5px;color:#67708A;} .n{text-align:right;white-space:nowrap;} tfoot td{font-weight:700;border-top:2px solid #14213D;border-bottom:none;} tfoot{display:table-row-group;}
+        .sign{margin-top:60px;display:flex;gap:40px;break-inside:avoid;} .sign div{flex:1;border-top:1px solid #14213D;margin-top:50px;padding-top:6px;font-size:11.5px;color:#67708A;}
+        .printbtn{margin-top:30px;padding:10px 22px;background:#14213D;color:#fff;border:none;border-radius:8px;font-size:14px;cursor:pointer;} @media print{ .printbtn{display:none;} body{padding:0;} }
+      </style></head><body><h1>${escapeHtml((cfg && cfg.companyName) || 'EXPREXA LOGISTICS')} — ${title}</h1><div class="meta">${meta}</div>${inner}<button class="printbtn" onclick="window.print()">Print / Save as PDF</button></body></html>`;
+    function printSummary(){
+      const people = byWorker(shown), cols = SUM_COLS.filter(x => x[0] === 'total' || people.some(p => p[x[0]]));
+      openPrintable(page('Advance Summary', escapeHtml(filterText()) + ' &middot; Printed ' + advDay(new Date().toISOString()), `
+        <h2>By worker</h2><table><thead><tr><th>Worker</th><th class="n">Requests</th>${cols.map(x => `<th class="n">${x[1]}</th>`).join('')}</tr></thead>
+        <tbody>${people.map(p => `<tr><td>${escapeHtml(p.name)}</td><td class="n">${p.n}</td>${cols.map(x => `<td class="n">${advRm(p[x[0]])}</td>`).join('')}</tr>`).join('')}</tbody>
+        <tfoot><tr><td>TOTAL</td><td class="n">${shown.length}</td>${cols.map(x => `<td class="n">${advRm(people.reduce((a, p) => a + p[x[0]], 0))}</td>`).join('')}</tr></tfoot></table>
+        <h2>Requests</h2><table><thead><tr><th>Date</th><th>Name</th><th>Reason</th><th>Status</th><th class="n">Amount</th></tr></thead>
+        <tbody>${shown.map(r => `<tr><td style="white-space:nowrap;">${advDay(r.submittedAt)}</td><td>${escapeHtml(r.name)}</td><td>${escapeHtml(r.reason || '–')}</td><td>${STATE[stateOf(r)][0]}${r.paidPv ? '<br>' + escapeHtml(r.paidPv) : ''}</td><td class="n">${advRm(r.amount)}</td></tr>`).join('')}</tbody></table>`));
+    }
+
+    // ---- Advance Pay ----
+    let payTouched = false;
+    const unpaidRows = () => rows.filter(r => stateOf(r) === 'unpaid').sort((a, b) => String(a.submittedAt).localeCompare(String(b.submittedAt)));
+    // Dates open wide enough to show every unpaid advance, so none is missed.
+    function payFilters(){
+      const list = unpaidRows(), cur = $v('ap-worker').value, who = {};
+      list.forEach(r => { who[r.workerId] = r.name; });
+      $v('ap-worker').innerHTML = `<option value="">All workers (compiled)</option>` + Object.keys(who).sort((a, b) => who[a].localeCompare(who[b])).map(id => `<option value="${escapeHtml(id)}">${escapeHtml(who[id])}</option>`).join('');
+      $v('ap-worker').value = who[cur] ? cur : '';
+      if(!payTouched){ $v('ap-from').value = list.length ? askedOn(list[0]) : myToday(); $v('ap-to').value = myToday(); }
+    }
+    function payRows(){
+      const w = $v('ap-worker').value, f = $v('ap-from').value, t = $v('ap-to').value;
+      return unpaidRows().filter(r => (!w || r.workerId === w) && (!f || askedOn(r) >= f) && (!t || askedOn(r) <= t));
+    }
+    function drawPay(){
+      const list = payRows(), out = $v('ap-out'), hidden = unpaidRows().length - list.length;
+      const more = hidden ? `<div class="help" style="margin-top:10px;">${hidden} other unpaid advance${hidden === 1 ? ' is' : 's are'} outside this worker or date choice.</div>` : '';
+      if(!list.length){ out.innerHTML = `<div class="empty">No approved, unpaid advances ${hidden ? 'for this choice' : 'right now'}.</div>${more}`; return; }
+      out.innerHTML = `<table class="logtable"><thead><tr><th>Date</th><th>Name</th><th>Reason</th><th>Amount</th></tr></thead><tbody>${list.map(r => `<tr>
+          <td class="mono">${advDay(r.submittedAt)}</td><td>${escapeHtml(r.name)}</td><td style="overflow-wrap:anywhere;">${escapeHtml(r.reason || '–')}</td><td class="mono" style="font-weight:600;white-space:nowrap;">${advRm(r.amount)}</td></tr>`).join('')}</tbody></table>
+        <div style="text-align:right;margin-top:12px;font-size:15px;font-weight:700;color:var(--ink);">Total: ${advRm(sum(list))}</div>${more}
+        <button class="btn btn-amber" id="ap-gen" style="margin-top:12px;">🔒 Generate PV &amp; Lock</button>`;
+      $v('ap-gen').onclick = generateAdvancePv;
+    }
+    async function generateAdvancePv(){
+      const list = payRows(); if(!list.length || _pvBusy) return;
+      _pvBusy = true; const btn = $v('ap-gen'); btn.disabled = true;
+      try{
+        if(!await uiConfirm(`Generate an Advance Pay Voucher for ${list.length} advance${list.length === 1 ? '' : 's'}, totalling ${advRm(sum(list))}?\n\nThey will be locked and marked as paid. This can't be undone.`)) return;
+        if(list.length > 400){ await uiNote('Too many for one voucher. Choose a shorter date range.'); return; }
+        btn.textContent = 'Generating…';
+        const w = $v('ap-worker').value, dmy = d => d.split('-').reverse().join('/');
+        const days = list.map(askedOn).sort(), range = days[0] === days[days.length - 1] ? dmy(days[0]) : dmy(days[0]) + ' to ' + dmy(days[days.length - 1]);
+        // The number, the voucher and the paid marks are saved together, or
+        // not at all, and only if every advance is still approved and unpaid.
+        const pv = await db.runTransaction(async tx => {
+          const counter = db.collection('epx_meta').doc('pvCounter'), c = await tx.get(counter);
+          const docs = await Promise.all(list.map(r => tx.get(col().doc(r.id))));
+          docs.forEach((d, i) => { const x = d.exists ? d.data() : {}; if(x.status !== 'approved' || x.paidPv || Number(x.amount) !== Number(list[i].amount)) throw new Error('changed'); });
+          const n = (c.exists ? (c.data().value || 0) : 0) + 1, no = 'PV-' + String(n).padStart(6, '0'), ref = db.collection('epx_pv').doc(no);
+          if((await tx.get(ref)).exists) throw new Error('number');
+          const v = { pvNumber: no, type: 'advance', label: (w ? list[0].name + ' — ' : '') + range,
+            rows: list.map(r => ({ id: r.id, workerId: r.workerId, name: r.name, date: askedOn(r), reason: r.reason || '', pay: Number(r.amount) })),
+            totalPay: sum(list), generatedAt: new Date().toISOString(), generatedBy: who() };
+          tx.set(counter, { value: n }); tx.set(ref, v);
+          docs.forEach((d, i) => tx.set(col().doc(list[i].id), Object.assign({}, d.data(), { paidPv: no, paidAt: v.generatedAt })));
+          return v;
+        });
+        _pvCache = null; pvs = null;
+        await logAudit('generate_pv', 'pv', pv.pvNumber, `Generated ${pv.pvNumber} (Advance) — ${pv.label}, ${advRm(pv.totalPay)}`);
+        await load(); await drawPvs();
+        await uiNote(`${pv.pvNumber} generated. Total ${advRm(pv.totalPay)}. These advances are now marked as paid.`);
+        printAdvancePv(pv);
+      }catch(e){
+        console.error('advance voucher failed:', e);
+        await uiNote(e.message === 'changed' ? 'One of these advances was changed or paid by someone else. No voucher was made. The list has been refreshed.'
+          : e.message === 'number' ? 'The next PV number is already used, so no voucher was made. Check the PV number in Setup.'
+          : 'Could not make the voucher. Check the connection, then look in the voucher list before trying again.');
+        payTouched = false; await load(); pvs = null; await drawPvs();
+      }finally{ _pvBusy = false; const b = $v('ap-gen'); if(b){ b.disabled = false; b.innerHTML = '🔒 Generate PV &amp; Lock'; } }
+    }
+    function printAdvancePv(pv){
+      const many = new Set(pv.rows.map(r => r.workerId)).size > 1;
+      openPrintable(page('Advance Pay Voucher', `${pv.pvNumber} &middot; ${escapeHtml(pv.label)} &middot; Generated ${advDay(pv.generatedAt)} ${advTime(pv.generatedAt)}`, `
+        <table><thead><tr><th>Name</th><th>Date asked</th><th>Reason</th><th class="n">Amount</th>${many ? '<th style="width:150px;">Received by (signature)</th>' : ''}</tr></thead>
+        <tbody>${pv.rows.map(r => `<tr${many ? ' style="height:44px;"' : ''}><td>${escapeHtml(r.name)}</td><td style="white-space:nowrap;">${r.date.split('-').reverse().join('/')}</td><td>${escapeHtml(r.reason || '–')}</td><td class="n"><b>${advRm(r.pay)}</b></td>${many ? '<td></td>' : ''}</tr>`).join('')}</tbody>
+        <tfoot><tr><td colspan="3">TOTAL PAID</td><td class="n">${advRm(pv.totalPay)}</td>${many ? '<td></td>' : ''}</tr></tfoot></table>
+        <div class="sign"><div>Prepared by (Admin)</div>${many ? '<div>Approved by</div>' : '<div>Worker Acknowledgement Signature</div>'}</div>`));
+    }
+    let pvShow = 50;
+    async function drawPvs(){
+      const box = $v('ap-pvs');
+      if(!pvs){ try{ pvs = (await db.collection('epx_pv').where('type', '==', 'advance').get()).docs.map(d => d.data()).sort((a, b) => String(b.pvNumber).localeCompare(String(a.pvNumber))); }
+        catch(e){ box.innerHTML = '<div class="empty">Could not load the vouchers. Open this tab again.</div>'; return; } }
+      const q = $v('ap-search').value.trim().toLowerCase();
+      const list = pvs.filter(p => !q || p.pvNumber.toLowerCase().includes(q) || p.rows.some(r => String(r.name).toLowerCase().includes(q)));
+      box.innerHTML = list.slice(0, pvShow).map(p => `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid var(--line);">
+          <div><div style="font-weight:600;font-size:13.5px;color:var(--ink);">${escapeHtml(p.pvNumber)} <span style="font-weight:400;color:var(--muted);font-size:12px;">${escapeHtml(p.label)}</span></div>
+            <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">${p.rows.length} advance${p.rows.length === 1 ? '' : 's'} &middot; ${advRm(p.totalPay)} &middot; ${advDay(p.generatedAt)}</div></div>
+          <button class="btn btn-ghost btn-sm" data-ap-pv="${escapeHtml(p.pvNumber)}">🖨️ Download</button></div>`).join('')
+        + (list.length > pvShow ? '<button class="btn btn-ghost btn-sm" id="ap-more" style="margin-top:10px;">Show more</button>' : '') || `<div class="empty">${q ? 'No vouchers match.' : 'No advance vouchers yet.'}</div>`;
+      box.querySelectorAll('[data-ap-pv]').forEach(b => b.onclick = () => printAdvancePv(pvs.find(p => p.pvNumber === b.dataset.apPv)));
+      const m = $v('ap-more'); if(m) m.onclick = () => { pvShow += 50; drawPvs(); };
+    }
+    const SEL = 'border-color:var(--green);color:var(--green);background:rgba(31,157,107,0.06);';
+    const show2 = pay => { $v('av-tab-pay').setAttribute('style', pay ? SEL : ''); $v('av-tab-req').setAttribute('style', pay ? '' : SEL);
+      $v('av-pay-panel').style.display = pay ? '' : 'none'; $v('av-req-panel').style.display = pay ? 'none' : ''; if(pay) drawPvs(); };
+    $v('av-tab-req').onclick = () => show2(false); $v('av-tab-pay').onclick = () => show2(true); show2(false);
+    $v('ap-worker').onchange = drawPay; ['ap-from','ap-to'].forEach(i => $v(i).onchange = () => { payTouched = true; drawPay(); }); $v('ap-search').oninput = () => drawPvs();
+    ['av-status','av-to'].forEach(i => $v(i).onchange = draw);
+    // A start date older than what is loaded reads the full history first,
+    // so the list and its download are never short.
+    $v('av-from').onchange = async () => { const f = $v('av-from').value;
+      if(f && !all && f < addDaysStr(myToday(), -89)){ all = true; $v('av-list').innerHTML = '<div class="empty">Loading older records…</div>'; await load(); } else draw(); }; $v('av-name').oninput = draw;
+    $v('av-clear').onclick = () => { $v('av-status').value = 'pending'; ['av-name','av-from','av-to'].forEach(i => $v(i).value = ''); draw(); };
+    await load();
   }
 
   async function renderOutsourceAdmin(){
