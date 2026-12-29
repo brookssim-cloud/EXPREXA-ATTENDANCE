@@ -731,7 +731,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-29f';
+  const APP_BUILD = '2026-12-29g';
   // The payslip script's address (ends in /exec). Not a secret. It is kept
   // here and not in Firebase, so nobody can point the PIN box somewhere else.
   const PAYSLIP_URL = 'https://script.google.com/macros/s/AKfycbxxQ-eQz8P8lVbDoM9wHXshPGiEfFkUzC2uW73GvgB81M1CinWAWkDLmIxNuOCHKGcQ6A/exec';
@@ -6332,7 +6332,8 @@
       };
       return;
     }
-    const workers = activeWorkers(await getWorkers()).slice().sort((a, b) => a.name.localeCompare(b.name)), byId = {}; workers.forEach(w => { byId[w.id] = w; });
+    // Only names are needed: the one-document list, unless another tab has the full one.
+    const workers = activeWorkers(_workerCache || await getWorkersForClock()).slice().sort((a, b) => a.name.localeCompare(b.name)), byId = {}; workers.forEach(w => { byId[w.id] = w; });
     const call = p => slipCall(Object.assign({ password:_slipPass }, p)).then(r => { if(!r.ok && r.code === 'password'){ _slipPass = ''; renderPayslipAdmin(); } return r; });
     const said = r => ({ size:'the file is empty or over 8 MB', notpdf:'not a PDF', wait:'too many wrong passwords, wait 15 minutes', none:'the file is no longer in Drive' })[r && r.code] || (r && (r.message || r.code)) || 'no connection';
     // Payslips for a month usually go out at its end or early in the next.
