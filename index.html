@@ -731,7 +731,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-29h';
+  const APP_BUILD = '2026-12-29i';
   // The payslip script's address (ends in /exec). Not a secret. It is kept
   // here and not in Firebase, so nobody can point the PIN box somewhere else.
   const PAYSLIP_URL = 'https://script.google.com/macros/s/AKfycbxxQ-eQz8P8lVbDoM9wHXshPGiEfFkUzC2uW73GvgB81M1CinWAWkDLmIxNuOCHKGcQ6A/exec';
@@ -2378,33 +2378,40 @@
   const SLIP_MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
   const slipMonth = m => { const [y, n] = String(m).split('-'); return (SLIP_MONTHS[Number(n) - 1] || '') + ' ' + y; };
   const slipBytes = b64 => { const s = atob(b64), a = new Uint8Array(s.length); for(let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i); return a; };
-  let _pdfLib = null;
+  let _pdfLib = null, _pdfWorker = null;
   function pdfLib(){
     const base = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
     return _pdfLib || (_pdfLib = new Promise((ok, no) => {
       const t = document.createElement('script'); t.src = base + 'pdf.min.js';
-      t.onload = () => { window.pdfjsLib.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.js'; ok(window.pdfjsLib); };
+      t.onload = () => { window.pdfjsLib.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.js';
+        // One helper, started now and used for every file.
+        try{ _pdfWorker = new window.pdfjsLib.PDFWorker(); }catch(e){ _pdfWorker = null; } ok(window.pdfjsLib); };
       t.onerror = () => { _pdfLib = null; t.remove(); no(new Error('PDF viewer not loaded')); };
       document.head.appendChild(t);
     }));
   }
-  const openPdf = async bytes => (await pdfLib()).getDocument({ data: bytes.slice(), isEvalSupported:false }).promise;
+  const openPdf = async bytes => { const lib = await pdfLib(), o = { data: bytes.slice(), isEvalSupported:false }; if(_pdfWorker && !_pdfWorker.destroyed) o.worker = _pdfWorker; return lib.getDocument(o).promise; };
   // Drawn inside the app: an installed iPhone app cannot open a PDF tab.
-  async function showSlip(res, title, sub){
+  // Opens at once and fills in when the file arrives. Gives back the answer.
+  async function showSlip(coming, title, sub){
     const old = document.getElementById('slip-modal'); if(old) old._close();
-    const bytes = slipBytes(res.data), file = new File([bytes], res.name, { type:'application/pdf' }), url = URL.createObjectURL(file);
-    const share = !!(navigator.canShare && navigator.canShare({ files:[file] }) && /iPhone|iPad|Android/i.test(navigator.userAgent));
+    let url = '';
     const m = document.createElement('div'); m.id = 'slip-modal';
     m.innerHTML = `<div class="hd"><div class="tt"><b>${escapeHtml(title)}</b><span>${escapeHtml(sub || '')}</span></div>
-        ${share ? '<button class="btn btn-primary" data-slip-share>Save</button>' : `<a class="btn btn-primary" href="${url}" download="${escapeHtml(res.name)}">Save</a>`}
-        <button class="btn btn-ghost" data-slip-close>Close</button></div>
-      <div class="pg"><div class="empty">Opening…</div></div>`;
+        <span data-slip-save></span><button class="btn btn-ghost" data-slip-close>Close</button></div>
+      <div class="pg"><div class="empty">Opening… · Sedang dibuka…</div></div>`;
     document.body.appendChild(m);
     const was = document.body.style.overflow; document.body.style.overflow = 'hidden';
     const esc = e => { if(e.key === 'Escape') m._close(); };
-    m._close = () => { document.removeEventListener('keydown', esc); document.body.style.overflow = was; URL.revokeObjectURL(url); m.remove(); };
+    m._close = () => { document.removeEventListener('keydown', esc); document.body.style.overflow = was; if(url) URL.revokeObjectURL(url); m.remove(); };
     document.addEventListener('keydown', esc);
     m.querySelector('[data-slip-close]').onclick = m._close;
+    let res; try{ res = await coming; }catch(e){ res = null; }
+    if(!m.isConnected) return res;
+    if(!res || !res.ok){ m._close(); return res; }
+    const bytes = slipBytes(res.data), file = new File([bytes], res.name, { type:'application/pdf' }); url = URL.createObjectURL(file);
+    const share = !!(navigator.canShare && navigator.canShare({ files:[file] }) && /iPhone|iPad|Android/i.test(navigator.userAgent));
+    m.querySelector('[data-slip-save]').outerHTML = share ? '<button class="btn btn-primary" data-slip-share>Save</button>' : `<a class="btn btn-primary" href="${url}" download="${escapeHtml(res.name)}">Save</a>`;
     const sh = m.querySelector('[data-slip-share]');
     if(sh) sh.onclick = async () => { try{ await navigator.share({ files:[file] }); }catch(e){ if(e.name !== 'AbortError'){ const a = document.createElement('a'); a.href = url; a.download = res.name; a.click(); } } };
     const pages = m.querySelector('.pg');
@@ -2418,6 +2425,7 @@
         pages.appendChild(c); await pg.render({ canvasContext: c.getContext('2d'), viewport: v }).promise;
       }
     }catch(e){ console.error('payslip not drawn:', e); pages.innerHTML = '<div class="empty">Could not show it here. Press Save to open it. · Tekan Save untuk buka.</div>'; }
+    return res;
   }
   function renderMyPayslips(body, worker, onBack){
     const $p = id => document.getElementById(id);
@@ -2430,6 +2438,12 @@
         <div style="font-size:12px;color:var(--muted);margin-top:10px;">First time: use the starting PIN from your admin, then choose your own. Not your login password. · Kali pertama: guna PIN permulaan daripada admin, kemudian pilih PIN anda sendiri. Bukan kata laluan log masuk.</div></div>
       <div id="ps-msg" style="margin-top:10px;font-size:13px;color:var(--red);"></div>`;
     $p('ps-back').onclick = e => { e.preventDefault(); onBack(); };
+    // While the PIN is being typed: wake the Google script and load the viewer.
+    fetch(PAYSLIP_URL, { mode:'no-cors', credentials:'omit' }).catch(() => {});
+    pdfLib().catch(() => {});
+    // Files already fetched, kept only while this screen is open.
+    const got = {};
+    const fetchSlip = (month, pin, early) => got[month] || (got[month] = { early, p: slipCall({ action:'myFile', workerId: worker.id, pin, month, early: !!early }).then(f => { if(!f.ok) delete got[month]; return f; }, () => { delete got[month]; return null; }) });
     const WHY = { nopin:'You have no payslip PIN yet. Ask your admin. · Anda belum ada PIN. Sila minta admin.', locked:'Locked after too many wrong PINs. Ask your admin for a new one. · Dikunci. Sila minta PIN baru daripada admin.',
       none:'That payslip is no longer there. Ask your admin. · Slip gaji ini tiada lagi. Sila tanya admin.' };
     const why = r => r.code === 'pin' ? `Wrong PIN. ${r.left} tr${r.left === 1 ? 'y' : 'ies'} left. · PIN salah. Tinggal ${r.left} cubaan.` : WHY[r.code] || 'Could not open payslips right now. Try again later. · Cuba lagi sebentar.';
@@ -2452,12 +2466,14 @@
       $p('ps-main').insertAdjacentHTML('beforeend', '<a class="backlink" href="#" id="ps-change" style="display:inline-block;margin-top:10px;">Change my PIN · Tukar PIN</a>');
       $p('ps-change').onclick = e => { e.preventDefault(); choosePin(pin, false); };
       $p('ps-main').querySelectorAll('[data-slip]').forEach(b => b.onclick = async () => {
-        if(b.disabled) return; const t = b.lastElementChild; b.disabled = true; t.textContent = 'Opening…'; msg.textContent = '';
-        let f; try{ f = await slipCall({ action:'myFile', workerId: worker.id, pin, month: b.dataset.slip }); }catch(e){ f = null; }
-        b.disabled = false; t.textContent = 'View · Lihat';
-        if(!$p('ps-main')) return;
-        if(f && f.ok) await showSlip(f, slipMonth(b.dataset.slip), worker.name); else msg.textContent = f ? why(f) : FAIL;
+        const month = b.dataset.slip; msg.textContent = '';
+        const g = fetchSlip(month, pin, false);
+        const f = await showSlip(g.p, slipMonth(month), worker.name);
+        if(f && f.ok){ if(g.early){ g.early = false; slipCall({ action:'mySeen', workerId: worker.id, pin, month }).catch(() => {}); } }
+        else if($p('ps-msg')) $p('ps-msg').textContent = f ? why(f) : FAIL;
       });
+      // The newest one is nearly always the one wanted: fetch it now.
+      if(r.version >= 3 && r.list.length) fetchSlip(r.list[0].month, pin, true);
     }
     // The office only ever knows the starting PIN, never the one chosen here.
     function choosePin(old, first){
@@ -2480,7 +2496,7 @@
         this.disabled = true; this.textContent = 'Saving…'; say('');
         let r; try{ r = await slipCall({ action:'setPin', workerId: worker.id, pin: old, newPin: a }); }catch(e){ r = null; }
         if(!$p('ps-set')) return;
-        if(r && r.ok){ if(await list(a)){ $p('ps-msg').innerHTML = '<b style="color:var(--green);">✓ PIN saved. Use it next time. · PIN disimpan.</b>'; } return; }
+        if(r && r.ok){ if(r.list ? (showList(r, a), true) : await list(a)){ $p('ps-msg').innerHTML = '<b style="color:var(--green);">✓ PIN saved. Use it next time. · PIN disimpan.</b>'; } return; }
         this.disabled = false; this.textContent = 'Save my PIN · Simpan PIN';
         // The save may have gone through even when the answer was lost.
         say(!r ? FAIL + ' If it still fails, go back and open with your new PIN.' : r.code === 'weak' ? 'Too easy to guess. Choose another. · Terlalu mudah diteka. Pilih yang lain.' : r.code === 'same' ? 'Choose a PIN different from the old one. · Pilih PIN yang berbeza daripada yang lama.' : why(r));
@@ -6415,7 +6431,7 @@
       $s('sl-foot').innerHTML = noPin.length < workers.length ? '<div class="sl-foot"><button class="btn btn-ghost btn-sm" id="sl-newall" style="width:auto;">New PINs for everyone</button><span class="help">Only if the printed PINs were lost.</span></div>' : '';
       if($s('sl-newall')) $s('sl-newall').onclick = async function(){ if(busy || !await uiConfirm(`Make new PINs for all ${workers.length} workers?\n\nEvery PIN stops working, including the ones workers chose themselves. The new starting PINs are shown once.`)) return; this.disabled = true; this.textContent = 'Making…'; try{ await makePins(workers, false); }catch(e){ await uiNote('Could not connect. Try again.'); await load(); } };
       const on = (k, fn) => $s('sl-status').querySelectorAll(`[data-sl-${k}]`).forEach(b => b.onclick = async () => { if(b.disabled || busy) return; const t = b.textContent; b.disabled = true; b.textContent = '…'; try{ await fn(byId[b.getAttribute('data-sl-' + k)]); }catch(e){ await uiNote('Could not connect. Try again.'); } b.disabled = false; b.textContent = t; });
-      on('view', async w => { const m = month(), r = await call({ action:'view', workerId:w.id, month:m }); if(r.ok) await showSlip(r, w.name, slipMonth(m)); else await uiNote('Could not open it: ' + said(r) + '.'); });
+      on('view', async w => { const m = month(), r = await showSlip(call({ action:'view', workerId:w.id, month:m }), w.name, slipMonth(m)); if(!r || !r.ok) await uiNote('Could not open it: ' + said(r) + '.'); });
       on('del', async w => { const m = month(); if(!await uiConfirm(`Remove the ${slipMonth(m)} payslip of ${w.name}?\n\nThe worker will no longer see it. The file goes to your Google Drive trash.`)) return;
         const r = await call({ action:'remove', workerId:w.id, month:m }); if(!r.ok){ await uiNote('Could not remove it: ' + said(r) + '.'); return; } await logAudit('remove_payslip', 'payslip', w.id, `Removed the ${slipMonth(m)} payslip of ${w.name}`); await load(); });
       on('pin', async w => { if(!await uiConfirm(st.pins[w.id] ? `Give ${w.name} a new starting PIN?\n\nThe old one stops working. They will choose their own PIN when they use it.` : `Make a payslip PIN for ${w.name}?`)) return; await makePins([w], false); });
