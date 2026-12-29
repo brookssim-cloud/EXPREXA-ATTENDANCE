@@ -707,7 +707,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-29a';
+  const APP_BUILD = '2026-12-29b';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -1010,6 +1010,26 @@
         .where('date', '>=', fromDate).where('date', '<=', toDate).get();
       return snap.docs.map(d => d.data());
     }catch(e){ console.error('getLogBetween failed:', e); return []; }
+  }
+  // One worker's records for a range of days. Asked day by day, because an
+  // exact worker and an exact day need no special index in Firebase. Asked by
+  // name as well, for records filed under an older account of the same person.
+  // Throws when a read is refused: an empty answer would look like days off.
+  async function getWorkerLogBetween(worker, fromDate, toDate){
+    const days = []; for(let d = fromDate; d <= toDate && days.length <= 62; d = addDaysStr(d, 1)) days.push(d);
+    const col = db.collection('epx_log'), by = {};
+    const keep = snap => snap.docs.forEach(d => { const e = d.data(); by[e.id || d.id] = e; });
+    if(days.length > 62){
+      // Longer than two months: one read of everything this worker has.
+      (await Promise.all([col.where('workerId', '==', worker.id).get(), col.where('name', '==', worker.name).get()])).forEach(keep);
+      return Object.values(by).filter(e => e.date >= fromDate && e.date <= toDate);
+    }
+    for(let i = 0; i < days.length; i += 10){
+      (await Promise.all(days.slice(i, i + 10).flatMap(d => [
+        col.where('workerId', '==', worker.id).where('date', '==', d).get(),
+        col.where('name', '==', worker.name).where('date', '==', d).get() ]))).forEach(keep);
+    }
+    return Object.values(by);
   }
   async function getRecentLog(limitN){
     if(!db) return [];
@@ -5395,7 +5415,15 @@
       const worker = workers.find(w=>w.id===workerId);
       lastWeeklyWorker = worker;
       this.disabled = true; this.textContent = 'Loading…';
-      const log = await payRows('log|' + fromStr + '|' + toStr, () => getLogBetween(fromStr, toStr));
+      let log;
+      try{ log = await payRows('logw|' + workerId + '|' + fromStr + '|' + toStr, () => getWorkerLogBetween(worker, fromStr, toStr)); }
+      catch(e){
+        console.error('Base Pay report not read:', e);
+        lastWeeklyRows = [];
+        document.getElementById('rp-weekly-out').innerHTML = '<div class="banner banner-err">Could not read the clock records, so no report is shown. Check the connection. If the free daily reads are used up, it works again after 4pm.</div>';
+        this.disabled = false; this.textContent = 'Generate';
+        return;
+      }
       const grouped = groupEntriesByNameDate(log.filter(e => e.workerId === workerId || e.name === worker.name));
       const byDate = {};
       grouped.forEach(g => byDate[g.date] = g);
