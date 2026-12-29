@@ -707,7 +707,10 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-29b';
+  const APP_BUILD = '2026-12-29c';
+  // The payslip script's address (ends in /exec). Not a secret. It is kept
+  // here and not in Firebase, so nobody can point the PIN box somewhere else.
+  const PAYSLIP_URL = '';
   function buildTag(){
     return `<span onclick="window.__sw &amp;&amp; window.__sw.check &amp;&amp; window.__sw.check()"
       style="display:inline-block;margin-top:5px;padding:3px 9px;border-radius:999px;
@@ -1270,6 +1273,13 @@
   // whenever a worker is saved, so edits still show immediately.
   let _workerCache = null;
   function invalidateWorkerCache(){ _workerCache = null; }
+  // The worker as they are right now, for checking a password: the login
+  // page may have been open since before a reset.
+  async function freshWorker(w){
+    if(!w) return null;
+    try{ const d = await db.collection('epx_workers').doc(w.id).get(); return d.exists ? d.data() : null; }
+    catch(e){ console.error('worker not read again:', e); return w; }
+  }
   async function getWorkers(){
     if(!db) return [];
     if(_workerCache) return _workerCache;
@@ -1432,9 +1442,17 @@
     if(resigned) w.deviceId = null;
     return saveWorker(w);
   }
-  async function saveWorker(w){
+  // Password fields are left exactly as they are in the database unless the
+  // caller says it is changing them. A page opened before a password reset
+  // still holds the old one, and saving anything from it would bring it back.
+  const PASS_FIELDS = ['passwordHash', 'mustChangePass', 'passResetAt', 'passChangedAt'];
+  async function saveWorker(w, withPassword){
     if(!db) return false;
     try{
+      if(!withPassword){
+        const cur = await db.collection('epx_workers').doc(w.id).get();
+        if(cur.exists){ const c = cur.data(); w = Object.assign({}, w); PASS_FIELDS.forEach(k => { if(c[k] !== undefined) w[k] = c[k]; else delete w[k]; }); }
+      }
       // A worker taken from the directory may lack long fields (old photos):
       // merge, so saving it never wipes what isn't in hand.
       if(w._slim){ const c = Object.assign({}, w); delete c._slim; await db.collection('epx_workers').doc(w.id).set(c, { merge: true }); }
@@ -2285,6 +2303,91 @@
     }
 
   // =========================================================
+  // PAYSLIPS
+  // =========================================================
+  // The PDFs live in a private Drive folder. A Google script hands one over
+  // only for the payslip password (admins) or that worker's own PIN. Nothing
+  // about a payslip, a PIN or that password is ever written to Firebase.
+  async function slipCall(payload){
+    const res = await fetch(PAYSLIP_URL, { method:'POST', body: JSON.stringify(payload), redirect:'follow', credentials:'omit' });
+    if(!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  }
+  const SLIP_MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  const slipMonth = m => { const [y, n] = String(m).split('-'); return (SLIP_MONTHS[Number(n) - 1] || '') + ' ' + y; };
+  const slipBytes = b64 => { const s = atob(b64), a = new Uint8Array(s.length); for(let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i); return a; };
+  let _pdfLib = null;
+  function pdfLib(){
+    const base = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+    return _pdfLib || (_pdfLib = new Promise((ok, no) => {
+      const t = document.createElement('script'); t.src = base + 'pdf.min.js';
+      t.onload = () => { window.pdfjsLib.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.js'; ok(window.pdfjsLib); };
+      t.onerror = () => { _pdfLib = null; t.remove(); no(new Error('PDF viewer not loaded')); };
+      document.head.appendChild(t);
+    }));
+  }
+  const openPdf = async bytes => (await pdfLib()).getDocument({ data: bytes.slice(), isEvalSupported:false }).promise;
+  // Drawn inside the app: an installed iPhone app cannot open a PDF tab.
+  async function showSlip(box, res, title){
+    const bytes = slipBytes(res.data), file = new File([bytes], res.name, { type:'application/pdf' }), url = URL.createObjectURL(file);
+    if(box._slipUrl) URL.revokeObjectURL(box._slipUrl); box._slipUrl = url;
+    const share = !!(navigator.canShare && navigator.canShare({ files:[file] }) && /iPhone|iPad|Android/i.test(navigator.userAgent));
+    box.innerHTML = `<div style="border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;"><b>${escapeHtml(title)}</b>
+        <span style="display:flex;gap:6px;">${share ? '<button class="btn btn-primary btn-sm" data-slip-share style="width:auto;">Save · Simpan</button>' : `<a class="btn btn-primary btn-sm" style="width:auto;text-decoration:none;" href="${url}" download="${escapeHtml(res.name)}">Save · Simpan</a>`}
+        <button class="btn btn-ghost btn-sm" data-slip-close>Close · Tutup</button></span></div>
+      <div data-slip-pages><div class="empty">Opening…</div></div></div>`;
+    box.querySelector('[data-slip-close]').onclick = () => { box.innerHTML = ''; URL.revokeObjectURL(url); };
+    const sh = box.querySelector('[data-slip-share]');
+    if(sh) sh.onclick = async () => { try{ await navigator.share({ files:[file] }); }catch(e){ if(e.name !== 'AbortError'){ const a = document.createElement('a'); a.href = url; a.download = res.name; a.click(); } } };
+    const pages = box.querySelector('[data-slip-pages]');
+    box.scrollIntoView({ behavior:'smooth', block:'start' });
+    try{
+      const pdf = await openPdf(bytes); pages.innerHTML = '';
+      for(let i = 1; i <= Math.min(pdf.numPages, 10); i++){
+        const pg = await pdf.getPage(i), v0 = pg.getViewport({ scale:1 }), wide = Math.max(pages.clientWidth, 280) * Math.min(window.devicePixelRatio || 1, 3);
+        const v = pg.getViewport({ scale: Math.max(wide, 900) / v0.width }), c = document.createElement('canvas');
+        c.width = v.width; c.height = v.height; c.style.cssText = 'width:100%;display:block;border:1px solid var(--line);margin-bottom:8px;background:#fff;';
+        pages.appendChild(c); await pg.render({ canvasContext: c.getContext('2d'), viewport: v }).promise;
+      }
+    }catch(e){ console.error('payslip not drawn:', e); pages.innerHTML = '<div class="empty">Could not show it here. Press Save to open it. · Tekan Simpan untuk buka.</div>'; }
+  }
+  function renderMyPayslips(body, worker, onBack){
+    const $p = id => document.getElementById(id);
+    body.innerHTML = `<a class="backlink" href="#" id="ps-back">&lsaquo; Back</a>
+      <div class="field" style="margin-top:12px;"><label>Logged in as</label>
+        <div style="padding:12px 14px;border:1.5px solid var(--line);border-radius:10px;font-weight:600;color:var(--ink);background:#F7F8FB;">${escapeHtml(worker.name)}</div></div>
+      <div id="ps-main"><div class="field"><label>Payslip PIN (6 digits) · PIN slip gaji</label>
+        <input type="password" id="ps-pin" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="••••••" style="letter-spacing:6px;"></div>
+        <button class="btn btn-primary" id="ps-go">Open · Buka</button>
+        <div style="font-size:12px;color:var(--muted);margin-top:10px;">Not your login password. Ask your admin if you have no PIN, and never share it. · Bukan kata laluan log masuk. Jangan kongsi PIN anda.</div></div>
+      <div id="ps-msg" style="margin-top:10px;font-size:13px;color:var(--red);"></div><div id="ps-view"></div>`;
+    $p('ps-back').onclick = e => { e.preventDefault(); onBack(); };
+    const WHY = { nopin:'You have no payslip PIN yet. Ask your admin. · Anda belum ada PIN. Sila minta admin.', locked:'Locked after too many wrong PINs. Ask your admin for a new one. · Dikunci. Sila minta PIN baru daripada admin.',
+      none:'That payslip is no longer there. Ask your admin. · Slip gaji ini tiada lagi. Sila tanya admin.' };
+    const why = r => r.code === 'pin' ? `Wrong PIN. ${r.left} tr${r.left === 1 ? 'y' : 'ies'} left. · PIN salah. Tinggal ${r.left} cubaan.` : WHY[r.code] || 'Could not open payslips right now. Try again later. · Cuba lagi sebentar.';
+    const FAIL = 'Could not connect. Check your internet and try again. · Gagal disambung. Cuba lagi.';
+    $p('ps-pin').onkeydown = e => { if(e.key === 'Enter') $p('ps-go').click(); };
+    $p('ps-go').onclick = async function(){
+      const pin = $p('ps-pin').value.trim(), msg = $p('ps-msg');
+      if(!/^\d{6}$/.test(pin)){ msg.textContent = 'The PIN is 6 numbers. · PIN ialah 6 nombor.'; return; }
+      this.disabled = true; this.textContent = 'Opening…'; msg.textContent = '';
+      let r; try{ r = await slipCall({ action:'myList', workerId: worker.id, pin }); }catch(e){ r = null; }
+      if(!$p('ps-main')) return;
+      if(!r || !r.ok){ this.disabled = false; this.textContent = 'Open · Buka'; $p('ps-pin').value = ''; msg.textContent = r ? why(r) : FAIL; return; }
+      $p('ps-main').innerHTML = r.list.length ? r.list.map(x => `<button class="btn btn-ghost" data-slip="${escapeHtml(x.month)}" style="width:100%;padding:14px;margin-bottom:8px;display:flex;justify-content:space-between;"><span>📄 ${slipMonth(x.month)}</span><span>View · Lihat</span></button>`).join('')
+        : '<div class="empty">No payslips yet. · Tiada slip gaji lagi.</div>';
+      $p('ps-main').querySelectorAll('[data-slip]').forEach(b => b.onclick = async () => {
+        if(b.disabled) return; const t = b.lastElementChild; b.disabled = true; t.textContent = 'Opening…'; msg.textContent = '';
+        let f; try{ f = await slipCall({ action:'myFile', workerId: worker.id, pin, month: b.dataset.slip }); }catch(e){ f = null; }
+        b.disabled = false; t.textContent = 'View · Lihat';
+        if(!$p('ps-view')) return;
+        if(f && f.ok) await showSlip($p('ps-view'), f, slipMonth(b.dataset.slip)); else msg.textContent = f ? why(f) : FAIL;
+      });
+    };
+  }
+
+  // =========================================================
   // ADVANCE REQUEST
   // =========================================================
   // The worker asks for an amount; an admin approves or rejects it. Above
@@ -2433,19 +2536,52 @@
       if(!selectedName){ msg.style.color='var(--red)'; msg.textContent='Please select your name from the list.'; return; }
       if(!pass){ msg.style.color='var(--red)'; msg.textContent='Please enter your password.'; return; }
       btn.disabled = true; btn.textContent = 'Checking…';
-      const worker = workers.find(w => w.name === selectedName);
+      const worker = await freshWorker(workers.find(w => w.name === selectedName));
       const hash = await sha256Hex(pass);
-      if(!worker || hash !== worker.passwordHash){
+      if(!worker || worker.resigned || hash !== worker.passwordHash){
         btn.disabled = false; btn.textContent = 'Log In';
         msg.style.color = 'var(--red)'; msg.textContent = 'Incorrect name or password.';
         return;
       }
+      if(worker.mustChangePass){ renderNewPassword(body, worker, () => renderOutsourceForm(body, worker, null)); return; }
       renderOutsourceForm(body, worker, null);
     };
     document.getElementById('login-btn').onclick = doLogin;
     document.getElementById('w-login-pass').onkeydown = (e) => { if(e.key === 'Enter') doLogin(); };
 
 
+  }
+
+  // First login with a temporary password: choose your own before going on.
+  function renderNewPassword(body, worker, next){
+    body.innerHTML = `<div class="banner" style="margin-bottom:14px;"><strong>Choose your own password · Pilih kata laluan sendiri</strong><br>
+        The one you were given works only once. · Kata laluan yang diberi hanya untuk sekali guna.</div>
+      <div class="field"><label>Logged in as</label><div style="padding:12px 14px;border:1.5px solid var(--line);border-radius:10px;font-weight:600;color:var(--ink);background:#F7F8FB;">${escapeHtml(worker.name)}</div></div>
+      <div class="field"><label>New password · Kata laluan baru</label><input type="password" id="np-1" autocomplete="new-password" placeholder="At least 6 characters · Sekurang-kurangnya 6"></div>
+      <div class="field"><label>Type it again · Taip sekali lagi</label><input type="password" id="np-2" autocomplete="new-password"></div>
+      <button class="btn btn-primary" id="np-go">Save and continue · Simpan</button>
+      <div id="np-msg" style="margin-top:10px;font-size:13px;color:var(--red);"></div>
+      <div style="font-size:12px;color:var(--muted);margin-top:10px;">Do not share it with anyone. · Jangan kongsi dengan sesiapa.</div>`;
+    const $n = id => document.getElementById(id);
+    $n('np-1').focus(); $n('np-2').onkeydown = e => { if(e.key === 'Enter') $n('np-go').click(); };
+    $n('np-go').onclick = async function(){
+      const p = $n('np-1').value, msg = $n('np-msg'); msg.textContent = '';
+      if(p.length < 6){ msg.textContent = 'Use at least 6 characters. · Sekurang-kurangnya 6 aksara.'; return; }
+      if(/^(.)\1+$/.test(p) || '01234567890'.includes(p) || '9876543210'.includes(p)){ msg.textContent = 'That one is too easy to guess. · Terlalu mudah diteka.'; return; }
+      if(p !== $n('np-2').value){ msg.textContent = 'The two are not the same. · Kedua-duanya tidak sama.'; return; }
+      this.disabled = true; this.textContent = 'Saving…';
+      try{
+        const hash = await sha256Hex(p);
+        if(hash === worker.passwordHash){ this.disabled = false; this.textContent = 'Save and continue · Simpan'; msg.textContent = 'Choose a different one from the one you were given. · Pilih yang lain daripada yang diberi.'; return; }
+        const now = Object.assign({}, worker, { passwordHash: hash, mustChangePass: false, passChangedAt: new Date().toISOString() });
+        await db.collection('epx_workers').doc(worker.id).set({ passwordHash: now.passwordHash, mustChangePass: false, passChangedAt: now.passChangedAt }, { merge: true });
+        invalidateWorkerCache(); await updateWorkerDir(now); Object.assign(worker, now);
+      }catch(e){
+        console.error('password not saved:', e);
+        this.disabled = false; this.textContent = 'Save and continue · Simpan'; msg.textContent = 'Could not save. Check your internet and try again. · Gagal disimpan. Cuba lagi.'; return;
+      }
+      await next();
+    };
   }
 
   async function renderClockForm(body, cfg, today){
@@ -2564,6 +2700,7 @@
             ${canClock ? `<button class="btn btn-primary" id="menu-clock" style="width:100%;padding:16px;font-size:15px;">🕐 Clock In / Clock Out</button>` : ''}
             ${canOutsource ? `<button class="btn btn-ghost" id="menu-outsource" style="width:100%;padding:16px;font-size:15px;">📝 Outsource Request</button>` : ''}
             <button class="btn btn-ghost" id="menu-advance" style="width:100%;padding:16px;font-size:15px;">💵 Advance Request · Mohon Pendahuluan</button>
+            ${PAYSLIP_URL ? `<button class="btn btn-ghost" id="menu-payslip" style="width:100%;padding:16px;font-size:15px;">💰 My Payslips · Slip Gaji Saya</button>` : ''}
             ${worker.onRoster ? `<button class="btn btn-ghost" id="menu-shift" style="width:100%;padding:16px;font-size:15px;">📅 My Shifts</button>` : ''}
             ${canClock ? `<button class="btn btn-ghost" id="menu-myatt" style="width:100%;padding:16px;font-size:15px;">🗓️ My Attendance · Kehadiran Saya</button>` : ''}
           </div>
@@ -2577,6 +2714,8 @@
         // them to #outsource just to log in again would be pointless friction.
         if(oBtn) oBtn.onclick = ()=> renderOutsourceForm(body, worker, ()=> showWorkerMenu(worker));
         document.getElementById('menu-advance').onclick = ()=> renderAdvanceForm(body, worker, ()=> showWorkerMenu(worker));
+        const pBtn = document.getElementById('menu-payslip');
+        if(pBtn) pBtn.onclick = ()=> renderMyPayslips(body, worker, ()=> showWorkerMenu(worker));
         const sBtn = document.getElementById('menu-shift');
         if(sBtn) sBtn.onclick = ()=> renderWorkerRoster(body, worker, ()=> showWorkerMenu(worker));
         const aBtn = document.getElementById('menu-myatt');
@@ -2597,13 +2736,18 @@
           return;
         }
         btn.disabled = true; btn.textContent = 'Checking…';
-        const worker = workers.find(w => w.name === selectedName);
+        const worker = await freshWorker(workers.find(w => w.name === selectedName));
         const hash = await sha256Hex(pass);
-        if(!worker || hash !== worker.passwordHash){
+        if(!worker || worker.resigned || hash !== worker.passwordHash){
           btn.disabled = false; btn.textContent = 'Log In';
           msg.style.color = 'var(--red)'; msg.textContent = 'Incorrect name or password.';
           return;
         }
+        if(worker.mustChangePass){ renderNewPassword(body, worker, () => enter(worker)); return; }
+        await enter(worker);
+      };
+      const enter = async worker => {
+        const btn = document.getElementById('login-btn') || document.getElementById('np-go') || {}, msg = document.getElementById('login-msg') || document.getElementById('np-msg') || { style:{} };
         if(worker.accessMode === 'outsource'){
           showWorkerMenu(worker);   // no device link needed — they never clock in
           return;
@@ -2810,6 +2954,7 @@
     { key:'lateness',     label:'Lateness' },
     { key:'outsource',    label:'Outsource Log' },
     { key:'advance',      label:'Advance' },
+    ...(PAYSLIP_URL ? [{ key:'payslips', label:'Payslips' }] : []),   // shown once the script is connected
     { key:'basepay',      label:'Base Pay' },
     { key:'outsourcepay', label:'Outsource Pay' },
     { key:'cashpv',       label:'Cash PV' },
@@ -2981,6 +3126,7 @@
         if(t.dataset.view === 'lateness') renderLateness();
         if(t.dataset.view === 'outsource') renderOutsourceAdmin();
         if(t.dataset.view === 'advance') renderAdvanceAdmin();
+        if(t.dataset.view === 'payslips') renderPayslipAdmin();
         if(t.dataset.view === 'basepay') renderBasePay();
         if(t.dataset.view === 'outsourcepay') renderOutsourcePay();
         if(t.dataset.view === 'cashpv') renderCashPv();
@@ -3968,6 +4114,49 @@
     }
   }
 
+  // Owner only: new temporary passwords for many workers in one go. Each is
+  // shown here once and has to be changed at that worker's next login.
+  async function openPasswordReset(box, redraw){
+    if(box.innerHTML){ box.innerHTML = ''; return; }
+    invalidateWorkerCache();
+    const list = activeWorkers(await getWorkers()).slice().sort((a, b) => a.name.localeCompare(b.name)), $r = id => document.getElementById(id);
+    if(!list.length){ await uiNote('Could not read the workers. Try again.'); return; }
+    box.innerHTML = `<div style="border:2px solid var(--amber);border-radius:12px;padding:14px;margin-bottom:14px;"><b>Reset worker passwords</b>
+      <div class="help">Their present passwords stop working <b>straight away</b>. Each person gets a temporary one and must choose their own at the next login. Nothing else changes: devices, clock records and pay stay the same.</div>
+      <label style="display:flex;gap:8px;align-items:center;font-size:13px;font-weight:600;padding:6px 0;"><input type="checkbox" id="rs-all" checked style="width:16px;height:16px;"> Everyone (${list.length})</label>
+      <div style="max-height:260px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:4px 10px;">${list.map(w => `<label style="display:flex;gap:8px;align-items:center;font-size:13px;padding:5px 0;"><input type="checkbox" class="rs-one" value="${escapeHtml(w.id)}" checked style="width:16px;height:16px;"> ${escapeHtml(w.name)}</label>`).join('')}</div>
+      <button class="btn btn-amber" id="rs-go" style="margin-top:12px;"></button></div>`;
+    const ones = [...box.querySelectorAll('.rs-one')], picked = () => ones.filter(x => x.checked).map(x => x.value);
+    const count = () => { const n = picked().length; $r('rs-go').textContent = `Reset ${n} password${n === 1 ? '' : 's'}`; $r('rs-go').disabled = !n; $r('rs-all').checked = n === ones.length; };
+    $r('rs-all').onchange = e => { ones.forEach(x => { x.checked = e.target.checked; }); count(); }; ones.forEach(x => { x.onchange = count; }); count();
+    $r('rs-go').onclick = async function(){
+      const ids = new Set(picked()), who = list.filter(w => ids.has(w.id)); if(!who.length) return;
+      if(!await uiConfirm(`Reset the password of ${who.length} worker${who.length === 1 ? '' : 's'} now?\n\nThey cannot log in or clock in until you give them the new one. Be ready to print or send them.`)) return;
+      this.disabled = true; this.textContent = 'Resetting…';
+      const made = {}, used = new Set(), at = new Date().toISOString();
+      who.forEach(w => { let p; do{ const a = new Uint32Array(1); crypto.getRandomValues(a); p = String(a[0] % 1000000).padStart(6, '0'); }while(used.has(p) || /^(.)\1+$/.test(p) || p === '123456'); used.add(p); made[w.id] = p; });
+      try{
+        // All together or not at all, with the login page's copy in the same save.
+        const batch = db.batch(), change = {};
+        for(const w of who){ change[w.id] = { passwordHash: await sha256Hex(made[w.id]), mustChangePass: true, passResetAt: at }; batch.set(db.collection('epx_workers').doc(w.id), change[w.id], { merge: true }); }
+        batch.set(db.collection('epx_meta').doc('workerDir'), { v: WORKER_DIR_V, list: (await getWorkers()).map(w => slimWorker(Object.assign({}, w, change[w.id] || {}))), at });
+        await batch.commit();
+      }catch(e){ console.error('password reset failed:', e); this.disabled = false; count(); await uiNote('Nothing was reset. Check the connection and try again.'); return; }
+      invalidateWorkerCache();
+      await logAudit('reset_passwords', 'worker', who.length === 1 ? who[0].id : 'many', `Reset the login password of ${who.length === 1 ? who[0].name : who.length + ' workers'}`);
+      if(redraw) await redraw();
+      const text = w => `${w.name}\nKata laluan sementara app Attendance / Temporary password: ${made[w.id]}\nTukar kepada kata laluan sendiri semasa log masuk. / You will choose your own when you log in.\nJangan kongsi. / Do not share it.`;
+      box.innerHTML = `<div style="border:2px solid var(--amber);border-radius:12px;padding:14px;margin-bottom:14px;"><b>Temporary passwords: shown this once</b>
+        <div class="help">Print them or send each person only their own <b>before you leave this page</b>. If one is lost, reset that worker again.</div>
+        <div style="display:flex;gap:8px;margin-bottom:8px;"><button class="btn btn-primary btn-sm" id="rs-print" style="width:auto;">Print slips to cut</button><button class="btn btn-ghost btn-sm" id="rs-done">Done, hide</button></div>
+        ${who.map(w => `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-top:1px solid var(--line);font-size:13px;"><span style="min-width:0;">${escapeHtml(w.name)}</span><span style="white-space:nowrap;"><b class="mono" style="letter-spacing:2px;margin-right:8px;">${made[w.id]}</b><button class="btn btn-ghost btn-sm" data-rs-copy="${escapeHtml(w.id)}">Copy message</button></span></div>`).join('')}</div>`;
+      box.scrollIntoView({ behavior:'smooth', block:'start' });
+      box.querySelectorAll('[data-rs-copy]').forEach(b => b.onclick = async () => { const w = who.find(x => x.id === b.dataset.rsCopy); try{ await navigator.clipboard.writeText(text(w)); b.textContent = 'Copied ✓'; }catch(e){ await uiNote(text(w)); } });
+      $r('rs-done').onclick = async () => { if(await uiConfirm('Hide the passwords? They cannot be shown again.')) box.innerHTML = ''; };
+      $r('rs-print').onclick = () => openPrintable(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Temporary passwords</title><style>body{font-family:Arial,sans-serif;margin:18px;color:#14213D;} .s{border:1px dashed #888;padding:14px 16px;break-inside:avoid;display:flex;justify-content:space-between;align-items:center;gap:20px;} small{color:#555;line-height:1.5;} b{font-size:22px;letter-spacing:4px;} button{margin:16px 0;padding:10px 20px;} @media print{button{display:none;}}</style></head><body>
+        ${who.map(w => `<div class="s"><div><strong>${escapeHtml(w.name)}</strong><br><small>Attendance app: temporary password. You will choose your own when you log in.<br>App Attendance: kata laluan sementara. Tukar semasa log masuk. Jangan kongsi.</small></div><b>${made[w.id]}</b></div>`).join('')}<button onclick="window.print()">Print</button></body></html>`);
+    };
+  }
   async function renderWorkerIds(){
     const el = document.getElementById('view-workers'); if(!el) return;
     el.innerHTML = `
@@ -4089,6 +4278,7 @@
 
       <div class="card">
         <h3>All Worker IDs</h3>
+        ${CURRENT_ADMIN && CURRENT_ADMIN.isOwner ? '<button class="btn btn-ghost btn-sm" id="wk-resetall" style="margin-bottom:10px;">🔑 Reset passwords</button><div id="wk-reset-box"></div>' : ''}
         <div class="field" style="margin-bottom:10px;"><input type="text" id="wk-search" placeholder="Search by name…"></div>
         <div id="wk-list"></div>
         <div class="card" style="margin-top:14px;">
@@ -4281,6 +4471,7 @@
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px;border:1px solid ${icMissing ? 'var(--amber)' : 'var(--line)'};border-radius:10px;margin-bottom:8px;${icMissing ? 'background:rgba(242,169,59,0.06);' : ''}">
           <div>
             <div style="font-weight:600;font-size:14px;color:${w.resigned?'var(--muted)':'var(--ink)'};">${escapeHtml(w.name)} <span style="color:var(--muted);font-size:11px;font-weight:500;">${empLabel}</span>${w.resigned ? ` <span style="color:#fff;background:var(--muted);font-size:10px;font-weight:700;padding:1px 6px;border-radius:4px;letter-spacing:.4px;">RESIGNED${w.resignedAt?' '+String(w.resignedAt).slice(0,10):''}</span>` : ''}${isDup ? ' <span style="color:var(--red);font-size:11px;font-weight:700;">⚠ DUPLICATE NAME</span>' : ''}${icMissing ? ' <span style="color:var(--amber);font-size:11px;font-weight:600;">⚠ IC not uploaded</span>' : ''}</div>
+            ${w.mustChangePass && !w.resigned ? '<div style="font-size:11.5px;font-weight:600;color:var(--amber-dark);margin-top:3px;">🔑 Temporary password, not changed yet</div>' : ''}
             <div id="act-${w.id}" style="font-size:11.5px;margin-top:3px;"></div>
             <div style="font-size:12px;color:var(--muted);margin-top:2px;">${termLabel} pay &middot; ${rateLabel} &middot; ${outsourceRateLabel}${w.workStartTime ? ' &middot; ' + w.workStartTime + '–' + addMinutesToTime(w.workStartTime, STANDARD_SHIFT_MINUTES) : ''}${(Array.isArray(w.restDays) && w.restDays.length) ? ' &middot; off ' + w.restDays.slice().sort().map(n=>['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][n]).join('/') : ''} &middot; ${w.deviceId ? 'Device linked' : 'No device yet'}${w.accessMode === 'clock' ? ' &middot; <span style="color:var(--amber-dark);">clock only</span>' : w.accessMode === 'outsource' ? ' &middot; <span style="color:var(--amber-dark);">outsource only</span>' : ''}</div>
           </div>
@@ -4414,6 +4605,8 @@
     }
     drawList();
     document.getElementById('wk-search').oninput = () => drawList();
+    const rs = document.getElementById('wk-resetall');
+    if(rs) rs.onclick = () => openPasswordReset(document.getElementById('wk-reset-box'), drawList);
 
     document.getElementById('wk-migrate-ic').onclick = async function(){
       this.disabled = true; this.textContent = 'Moving…';
@@ -4487,7 +4680,7 @@
         createdAt: prior ? (prior.createdAt || new Date().toISOString()) : new Date().toISOString()
       };
       if(icFrontData || icBackData) await saveWorkerIc(worker.id, icFrontData, icBackData);
-      const ok = await saveWorker(worker);
+      const ok = await saveWorker(worker, !!pass || !prior);
       if(ok && (!prior || prior.paymentTerm !== worker.paymentTerm || prior.dailyRate !== worker.dailyRate || prior.otRatePerHour !== worker.otRatePerHour || prior.name !== worker.name)) markUnpaidDirty('All');
       if(ok){
         // Rotation membership is shared: everyone ticked, plus this worker,
@@ -6039,6 +6232,152 @@
     document.getElementById('lt-name').oninput = () => { if(rows.length) draw(); };
     document.getElementById('lt-filter').onchange = () => { if(rows.length) draw(); };
     load();
+  }
+
+  // ---------- Payslips tab ----------
+  // "ALI - December 2026.pdf" → name and month. Malay months work too.
+  function readSlipName(fileName){
+    const base = String(fileName).replace(/\.pdf$/i, '').replace(/[_\u2013\u2014]/g, m => m === '_' ? ' ' : '-').replace(/\(\d+\)\s*$/, '').trim();
+    const M = { jan:1,feb:2,mar:3,mac:3,apr:4,may:5,mei:5,jun:6,jul:7,aug:8,ogo:8,ogos:8,sep:9,oct:10,okt:10,nov:11,dec:12,dis:12 };
+    const m = /^(.*?)[\s-]*\b([A-Za-z]{3,9})[\s-]*(20\d\d)$/.exec(base), n = m && (M[m[2].toLowerCase()] || M[m[2].toLowerCase().slice(0, 3)]);
+    return n ? { name: m[1].replace(/[\s-]+$/, ''), month: m[3] + '-' + String(n).padStart(2, '0') } : { name: base, month: null };
+  }
+  const nameWords = x => String(x || '').toUpperCase().replace(/[^A-Z0-9@ ]/g, ' ').split(/\s+/).filter(Boolean);
+  // Exact name first. A short name counts only if exactly one worker has all its words.
+  function matchSlip(name, workers){
+    const w = nameWords(name); if(!w.length) return { id:null, how:'none' };
+    const same = workers.filter(x => nameWords(x.name).join(' ') === w.join(' '));
+    if(same.length === 1) return { id: same[0].id, how:'exact' };
+    const has = workers.filter(x => { const n = nameWords(x.name); return w.every(y => n.includes(y)); });
+    return has.length === 1 ? { id: has[0].id, how:'part' } : { id:null, how: same.length + has.length ? 'many' : 'none' };
+  }
+  let _slipPass = '';      // kept only while this page is open
+  async function renderPayslipAdmin(){
+    const el = document.getElementById('view-payslips'); if(!el) return;
+    if(!PAYSLIP_URL){ el.innerHTML = '<div class="card"><h3>Payslips</h3><div class="banner">Not connected to Google Drive yet. Set up the payslip script first, then its address goes into the app.</div></div>'; return; }
+    const $s = id => document.getElementById(id);
+    if(!_slipPass){
+      el.innerHTML = `<div class="card"><h3>Payslips</h3><div class="help">Payslips have their own password, separate from your admin login. It is asked again each time the app is reopened.</div>
+        <div class="field"><label>Payslip password</label><input type="password" id="sl-pass" autocomplete="off"></div><button class="btn btn-primary" id="sl-in">Open</button><div id="sl-msg" style="margin-top:10px;font-size:13px;color:var(--red);"></div></div>`;
+      $s('sl-pass').onkeydown = e => { if(e.key === 'Enter') $s('sl-in').click(); };
+      $s('sl-in').onclick = async function(){
+        const p = $s('sl-pass').value; if(!p) return; this.disabled = true; this.textContent = 'Checking…';
+        let r; try{ r = await slipCall({ action:'status', password:p, month: myToday().slice(0, 7) }); }catch(e){ r = null; }
+        if(r && r.ok){ _slipPass = p; renderPayslipAdmin(); return; }
+        if(!$s('sl-in')) return; this.disabled = false; this.textContent = 'Open'; $s('sl-pass').value = '';
+        $s('sl-msg').textContent = !r ? 'Could not reach the payslip script. Check the connection and that it is deployed for "Anyone".' : r.code === 'password' ? 'Wrong payslip password.' : r.code === 'wait' ? 'Too many wrong passwords. Try again in 15 minutes.' : r.code === 'setup' ? 'The script still has its starting password. Change it and deploy again.' : 'Could not open: ' + (r.message || r.code);
+      };
+      return;
+    }
+    const workers = activeWorkers(await getWorkers()).slice().sort((a, b) => a.name.localeCompare(b.name)), byId = {}; workers.forEach(w => { byId[w.id] = w; });
+    const call = p => slipCall(Object.assign({ password:_slipPass }, p)).then(r => { if(!r.ok && r.code === 'password'){ _slipPass = ''; renderPayslipAdmin(); } return r; });
+    const said = r => ({ size:'the file is empty or over 8 MB', notpdf:'not a PDF', wait:'too many wrong passwords, wait 15 minutes', none:'the file is no longer in Drive' })[r && r.code] || (r && (r.message || r.code)) || 'no connection';
+    // Payslips for a month usually go out at its end or early in the next.
+    const now = myToday(), first = Number(now.slice(8)) <= 20 ? addDaysStr(now.slice(0, 8) + '01', -1).slice(0, 7) : now.slice(0, 7);
+    const opts = []; { let [y, m] = now.slice(0, 7).split('-').map(Number); for(let i = 0; i < 24; i++){ opts.push(y + '-' + String(m).padStart(2, '0')); if(--m < 1){ m = 12; y--; } } }
+    el.innerHTML = `<div class="card"><h3>Payslips</h3>
+        <div class="field"><label>Month</label><select id="sl-month">${opts.map(o => `<option value="${o}"${o === first ? ' selected' : ''}>${slipMonth(o)}</option>`).join('')}</select></div>
+        <div class="field"><label>Choose the PDFs, one per worker</label><input type="file" id="sl-files" accept="application/pdf,.pdf" multiple></div>
+        <div class="help">Name each file like <b>ALI - December 2026.pdf</b>. The full name is safest. Nothing is uploaded until you check the list and press Upload.</div>
+        <div id="sl-list"></div></div>
+      <div class="card"><h3 id="sl-h">Who has a payslip</h3><div id="sl-status"><div class="empty">Loading…</div></div><div id="sl-view"></div></div>`;
+    let st = null, files = [], busy = false;
+    const month = () => $s('sl-month').value;
+    async function load(){
+      const m = month(); $s('sl-h').textContent = 'Payslips for ' + slipMonth(m); $s('sl-status').innerHTML = '<div class="empty">Loading…</div>'; st = null;
+      let r; try{ r = await call({ action:'status', month:m }); }catch(e){ r = null; }
+      if(!$s('sl-status') || month() !== m) return;
+      if(!r || !r.ok){ $s('sl-status').innerHTML = `<div class="banner banner-err">Could not load: ${escapeHtml(said(r))}.</div>`; return; }
+      st = r; drawStatus(); if(files.length) drawFiles();
+    }
+    function drawStatus(){
+      const have = workers.filter(w => st.files[w.id]), noPin = workers.filter(w => !st.pins[w.id]);
+      $s('sl-status').innerHTML = `<div style="font-size:13px;margin-bottom:10px;"><b>${have.length}</b> of ${workers.length} uploaded &middot; <b>${have.filter(w => st.files[w.id].seen).length}</b> opened by the worker &middot; <b>${noPin.length}</b> without a PIN</div>
+        ${noPin.length ? `<button class="btn btn-amber btn-sm" id="sl-pins" style="width:auto;margin-bottom:12px;">Make PINs for the ${noPin.length} without one</button>` : ''}
+        <div style="overflow-x:auto;"><table class="logtable"><thead><tr><th>Worker</th><th>Payslip</th><th>PIN</th></tr></thead><tbody>${workers.map(w => { const f = st.files[w.id], p = st.pins[w.id]; return `<tr>
+          <td>${escapeHtml(w.name)}</td>
+          <td>${f ? `<b style="color:var(--green);font-size:12px;">Uploaded</b> <span style="font-size:11px;color:var(--muted);">${advDay(f.at)}</span><div style="font-size:11px;color:var(--muted);">${f.seen ? 'Opened ' + advDay(f.seen) : 'Not opened yet'}</div>
+            <div style="display:flex;gap:6px;margin-top:5px;"><button class="btn btn-ghost btn-sm" data-sl-view="${escapeHtml(w.id)}">View</button><button class="btn btn-ghost btn-sm" data-sl-del="${escapeHtml(w.id)}" style="color:var(--red);">Remove</button></div>` : '<span style="color:var(--muted);font-size:12px;">None</span>'}</td>
+          <td><span style="font-size:11.5px;font-weight:600;color:${p === 'set' ? 'var(--green)' : p === 'locked' ? 'var(--red)' : 'var(--muted)'};">${p === 'set' ? 'Set' : p === 'locked' ? 'Locked' : 'None'}</span><br><button class="btn btn-ghost btn-sm" data-sl-pin="${escapeHtml(w.id)}" style="margin-top:5px;">New PIN</button></td></tr>`; }).join('')}</tbody></table></div>`;
+      const on = (k, fn) => $s('sl-status').querySelectorAll(`[data-sl-${k}]`).forEach(b => b.onclick = async () => { if(b.disabled || busy) return; const t = b.textContent; b.disabled = true; b.textContent = '…'; try{ await fn(byId[b.getAttribute('data-sl-' + k)]); }catch(e){ await uiNote('Could not connect. Try again.'); } b.disabled = false; b.textContent = t; });
+      on('view', async w => { const m = month(), r = await call({ action:'view', workerId:w.id, month:m }); if(r.ok) await showSlip($s('sl-view'), r, w.name + ' · ' + slipMonth(m)); else await uiNote('Could not open it: ' + said(r) + '.'); });
+      on('del', async w => { const m = month(); if(!await uiConfirm(`Remove the ${slipMonth(m)} payslip of ${w.name}?\n\nThe worker will no longer see it. The file goes to your Google Drive trash.`)) return;
+        const r = await call({ action:'remove', workerId:w.id, month:m }); if(!r.ok){ await uiNote('Could not remove it: ' + said(r) + '.'); return; } await logAudit('remove_payslip', 'payslip', w.id, `Removed the ${slipMonth(m)} payslip of ${w.name}`); await load(); });
+      on('pin', async w => { if(!await uiConfirm(st.pins[w.id] ? `Give ${w.name} a new payslip PIN? The old one stops working.` : `Make a payslip PIN for ${w.name}?`)) return; await makePins([w], false); });
+      const all = $s('sl-pins'); if(all) all.onclick = async () => { if(busy || !await uiConfirm(`Make a payslip PIN for ${noPin.length} worker${noPin.length === 1 ? '' : 's'}?\n\nThe PINs are shown once, to print and hand out one by one.`)) return; all.disabled = true; all.textContent = 'Making…'; try{ await makePins(noPin, true); }catch(e){ await uiNote('Could not connect. Try again.'); await load(); } };
+    }
+    async function makePins(list, onlyMissing){
+      const r = await call({ action:'newPins', workerIds: list.map(w => w.id), onlyMissing });
+      if(!r.ok){ await uiNote('Could not make the PIN: ' + said(r) + '.'); return; }
+      const made = list.filter(w => r.pins[w.id]);
+      await logAudit('payslip_pin', 'payslip', made.length === 1 ? made[0].id : 'many', made.length === 1 ? `New payslip PIN for ${made[0].name}` : `New payslip PINs for ${made.length} workers`);
+      await load();
+      const v = $s('sl-view'); if(!v) return;
+      v.innerHTML = `<div style="border:2px solid var(--amber);border-radius:12px;padding:14px;margin-top:14px;"><b>New PIN${made.length === 1 ? '' : 's'}: shown this once</b>
+        <div class="help">Give each person only their own. If one is lost, make a new one.</div>
+        ${made.map(w => `<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-top:1px solid var(--line);"><span>${escapeHtml(w.name)}</span><b class="mono" style="letter-spacing:2px;">${r.pins[w.id]}</b></div>`).join('')}
+        <div style="display:flex;gap:8px;margin-top:10px;"><button class="btn btn-primary btn-sm" id="sl-print" style="width:auto;">Print slips to cut</button><button class="btn btn-ghost btn-sm" id="sl-hide">Done, hide</button></div></div>`;
+      v.scrollIntoView({ behavior:'smooth', block:'start' });
+      $s('sl-hide').onclick = () => { v.innerHTML = ''; };
+      $s('sl-print').onclick = () => openPrintable(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Payslip PINs</title><style>body{font-family:Arial,sans-serif;margin:18px;color:#14213D;} .s{border:1px dashed #888;padding:14px 16px;break-inside:avoid;display:flex;justify-content:space-between;align-items:center;gap:20px;} small{color:#555;} b{font-size:22px;letter-spacing:4px;} button{margin:16px 0;padding:10px 20px;} @media print{button{display:none;}}</style></head><body>
+        ${made.map(w => `<div class="s"><div><strong>${escapeHtml(w.name)}</strong><br><small>Payslip PIN: Attendance app &rarr; My Payslips. Do not share it.<br>PIN slip gaji: app Attendance &rarr; Slip Gaji Saya. Jangan kongsi.</small></div><b>${r.pins[w.id]}</b></div>`).join('')}<button onclick="window.print()">Print</button></body></html>`);
+    }
+    // ---- choosing and checking files ----
+    $s('sl-files').onchange = async function(){
+      const picked = [...this.files]; if(!picked.length) return;
+      $s('sl-list').innerHTML = '<div class="empty">Reading the files…</div>'; files = [];
+      for(const f of picked){
+        const r = readSlipName(f.name), m = matchSlip(r.name, workers), x = { f, read:r, workerId:m.id, how:m.how, state:'', inside:null };
+        try{
+          x.bytes = new Uint8Array(await f.arrayBuffer());
+          if(!x.bytes.length || x.bytes.length > 8 * 1024 * 1024) x.bad = 'Empty, or over 8 MB';
+          else if(String.fromCharCode(...x.bytes.slice(0, 5)) !== '%PDF-') x.bad = 'Not a PDF';
+          else try{ const pdf = await openPdf(x.bytes); let t = ''; for(let i = 1; i <= Math.min(pdf.numPages, 2); i++) t += ' ' + (await (await pdf.getPage(i)).getTextContent()).items.map(z => z.str).join(' '); x.text = nameWords(t); }catch(e){ x.text = null; }
+        }catch(e){ x.bad = 'Could not be read'; }
+        files.push(x);
+      }
+      drawFiles();
+    };
+    // Is the chosen worker's name printed inside the PDF? null = cannot tell.
+    const inside = x => { if(!x.workerId || !x.text || x.text.length < 5) return null; const n = nameWords(byId[x.workerId].name).filter(w => w.length > 1), run = x.text.join(''); return n.every(w => x.text.includes(w)) || run.includes(n.join('')); };
+    function problem(x){
+      if(x.bad) return x.bad;
+      if(!x.workerId) return x.how === 'many' ? 'More than one worker has this name. Choose one.' : 'No worker found with this name. Choose one.';
+      if(x.read.month && x.read.month !== month()) return `The file name says ${slipMonth(x.read.month)}, not ${slipMonth(month())}.`;
+      if(files.some(y => y !== x && !y.bad && y.state !== 'done' && y.workerId === x.workerId)) return 'Two files for the same worker.';
+      return '';
+    }
+    function drawFiles(){
+      if(!files.length || !$s('sl-list')) return;
+      const ready = files.filter(x => x.state !== 'done' && !problem(x)), stuck = files.filter(x => x.state !== 'done' && problem(x));
+      $s('sl-list').innerHTML = `<div style="margin-top:12px;">${files.map((x, i) => { const p = x.state === 'done' ? '' : problem(x), ins = inside(x), has = st && x.workerId && st.files[x.workerId] && x.state !== 'done';
+        return `<div style="padding:10px 0;border-top:1px solid var(--line);"><div style="font-size:12px;color:var(--muted);overflow-wrap:anywhere;">${escapeHtml(x.f.name)}</div>
+          <select data-sl-who="${i}" ${x.state === 'done' || x.bad || busy ? 'disabled' : ''} style="width:100%;margin-top:4px;"><option value="">Choose the worker…</option>${workers.map(w => `<option value="${escapeHtml(w.id)}"${w.id === x.workerId ? ' selected' : ''}>${escapeHtml(w.name)}</option>`).join('')}</select>
+          <div style="font-size:12px;margin-top:4px;">${x.state === 'done' ? '<b style="color:var(--green);">✓ Uploaded</b>' : p ? `<b style="color:var(--red);">${escapeHtml(p)}</b>` : `${ins === true ? '<span style="color:var(--green);font-weight:600;">✓ This name is printed inside the PDF</span>' : ins === false ? '<b style="color:var(--red);">⚠ This name was not found inside the PDF. Check it is the right person.</b>' : '<span style="color:var(--amber-dark);font-weight:600;">Could not read the PDF text. Check it yourself.</span>'}${has ? '<br><span style="color:var(--amber-dark);">Replaces the one already uploaded.</span>' : ''}`}${x.err ? `<br><b style="color:var(--red);">Not uploaded: ${escapeHtml(x.err)}</b>` : ''}</div></div>`; }).join('')}</div>
+        ${ready.length ? `<button class="btn btn-primary" id="sl-up" ${busy || !st ? 'disabled' : ''} style="margin-top:10px;">${busy ? 'Uploading…' : `Upload ${ready.length} payslip${ready.length === 1 ? '' : 's'} for ${slipMonth(month())}`}</button>` : ''}
+        ${stuck.length ? `<div class="help" style="margin-top:8px;">${stuck.length} file${stuck.length === 1 ? '' : 's'} with a problem will not be uploaded.</div>` : ''}`;
+      $s('sl-list').querySelectorAll('[data-sl-who]').forEach(s => s.onchange = () => { const x = files[+s.dataset.slWho]; x.workerId = s.value || null; x.how = 'chosen'; x.err = ''; drawFiles(); });
+      if($s('sl-up')) $s('sl-up').onclick = upload;
+    }
+    async function upload(){
+      if(busy) return; const m = month(), list = files.filter(x => x.state !== 'done' && !problem(x)), warn = list.filter(x => inside(x) !== true);
+      if(!await uiConfirm(`Upload ${list.length} payslip${list.length === 1 ? '' : 's'} for ${slipMonth(m)}? Each worker can see theirs straight away.${warn.length ? `\n\nPlease check: the name was not confirmed inside ${warn.length} file${warn.length === 1 ? '' : 's'}:\n${warn.slice(0, 8).map(x => byId[x.workerId].name).join('\n')}${warn.length > 8 ? '\n…' : ''}` : ''}`)) return;
+      busy = true; $s('sl-month').disabled = $s('sl-files').disabled = true; let n = 0;
+      for(const x of list){
+        const b = $s('sl-up'); if(b){ b.disabled = true; b.textContent = `Uploading ${++n} of ${list.length}…`; }
+        try{ let bin = ''; for(let i = 0; i < x.bytes.length; i += 32768) bin += String.fromCharCode.apply(null, x.bytes.subarray(i, i + 32768));
+          const r = await call({ action:'upload', workerId:x.workerId, name: byId[x.workerId].name, month:m, data: btoa(bin) }); if(r.ok){ x.state = 'done'; x.err = ''; } else x.err = said(r); }
+        catch(e){ x.err = 'no connection'; }
+        if(!$s('sl-list')) break;      // signed out, or the tab was redrawn
+      }
+      busy = false; const done = list.filter(x => x.state === 'done');
+      if(done.length) await logAudit('upload_payslip', 'payslip', m, `Uploaded ${done.length} payslip(s) for ${slipMonth(m)}`);
+      if(!$s('sl-month')) return;
+      $s('sl-month').disabled = $s('sl-files').disabled = false; $s('sl-files').value = ''; drawFiles(); await load();
+      await uiNote(done.length === list.length ? `${done.length} payslip${done.length === 1 ? '' : 's'} uploaded.` : `${done.length} of ${list.length} uploaded. The others show the reason. Press Upload to try them again.`);
+    }
+    $s('sl-month').onchange = () => { $s('sl-view').innerHTML = ''; drawFiles(); load(); };
+    await load();
   }
 
   // ---------- Advance tab ----------
@@ -7635,6 +7974,8 @@
       if([...document.querySelectorAll('textarea')].some(t => t.value && t.value.trim() && t.offsetParent !== null)) return true;
       // A Cash PV half filled in, or a receiver signing one.
       if(document.getElementById('cpv-sign') || document.getElementById('ui-modal')) return true;
+      // Temporary passwords or PINs on show: they cannot be shown again.
+      if(document.getElementById('rs-done') || document.getElementById('sl-hide')) return true;
       if(['pc-desc','pc-amount','pc-count'].some(id => { const x = document.getElementById(id); return x && String(x.value || '').trim(); })) return true;
       if(['cpv-payto','cpv-amount'].some(id => { const x = document.getElementById(id); return x && String(x.value || '').trim(); })) return true;
       // A save or a GPS check under way: its button is greyed out meanwhile.
