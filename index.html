@@ -731,7 +731,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-29g';
+  const APP_BUILD = '2026-12-29h';
   // The payslip script's address (ends in /exec). Not a secret. It is kept
   // here and not in Firebase, so nobody can point the PIN box somewhere else.
   const PAYSLIP_URL = 'https://script.google.com/macros/s/AKfycbxxQ-eQz8P8lVbDoM9wHXshPGiEfFkUzC2uW73GvgB81M1CinWAWkDLmIxNuOCHKGcQ6A/exec';
@@ -1296,7 +1296,8 @@
   // that barely changes. Held in memory for the page session and cleared
   // whenever a worker is saved, so edits still show immediately.
   let _workerCache = null;
-  function invalidateWorkerCache(){ _workerCache = null; }
+  function invalidateWorkerCache(){ _workerCache = null; _dirCache = null; }
+  let _dirCache = null;
   // The worker as they are right now, for checking a password: the login
   // page may have been open since before a reset.
   async function freshWorker(w){
@@ -1318,10 +1319,12 @@
   // live in their own collection, fetched only when actually viewed.
   // Who actually turned up on a given date. Returns a map of workerId to
   // 'both' (in and out), 'in' (clocked in only), or absent when not present.
-  async function attendanceMapFor(dateStr){
+  async function attendanceMapFor(dateStr, strict, workerId){
     if(!db) return {};
     try{
-      const snap = await db.collection('epx_log').where('date', '==', dateStr).get();
+      let q = db.collection('epx_log').where('date', '==', dateStr);
+      if(workerId) q = q.where('workerId', '==', workerId);
+      const snap = await q.get();
       const byWorker = {};
       snap.docs.forEach(d=>{
         const e = d.data();
@@ -1347,7 +1350,7 @@
         };
       });
       return out;
-    }catch(e){ console.error('attendanceMapFor failed:', e); return {}; }
+    }catch(e){ if(strict) throw e; console.error('attendanceMapFor failed:', e); return {}; }
   }
   // Arriving within this many minutes of the shift start counts as on time.
   const LATE_GRACE_MINUTES = 10;          // rostered shifts
@@ -1509,11 +1512,20 @@
   async function getWorkersForClock(){
     try{
       const d = await db.collection('epx_meta').doc('workerDir').get();
-      if(d.exists && d.data().v === WORKER_DIR_V && Array.isArray(d.data().list)) return d.data().list;
+      if(d.exists && d.data().v === WORKER_DIR_V && Array.isArray(d.data().list)){ _dirCache = { at: Date.now(), list: d.data().list }; return _dirCache.list; }
     }catch(e){}
     const all = await getWorkers();
     try{ await db.collection('epx_meta').doc('workerDir').set({ v: WORKER_DIR_V, list: all.map(slimWorker), at: new Date().toISOString() }); }catch(e){}
     return all;
+  }
+
+  // Names, groups and rest days for screens that only show things: the list
+  // already in hand if it is recent. Never for checking a password.
+  async function getWorkersLight(){
+    if(_workerCache) return _workerCache;
+    const list = _dirCache && Date.now() - _dirCache.at < 600000 ? _dirCache.list : await getWorkersForClock();
+    // In the database's own order, so team lists read the same as before.
+    return list.slice().sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   }
 
   // ---------- Payment Vouchers (PV) ----------
@@ -2056,18 +2068,39 @@
   // and lateness worked out by the same rules as the admin Lateness tab
   // (roster shift or Work start time, grace period, excuses). Only their own
   // records are read: a query on their worker id and the month's dates.
-  // That query needs a Firestore index (epx_log: workerId + date); until it
-  // exists, it falls back to all of their records and keeps the month.
-  async function getMyLogForMonth(workerId, fromD, toD){
+  // One worker, a list of dates, up to 30 to a query: an "in" on the date
+  // beside the worker id needs no index, and only their own records come back.
+  async function myByDates(collection, workerId, dates){
+    const parts = []; for(let i = 0; i < dates.length; i += 30) parts.push(dates.slice(i, i + 30));
     try{
-      const snap = await db.collection('epx_log').where('workerId', '==', workerId)
-        .where('date', '>=', fromD).where('date', '<=', toD).get();
-      return snap.docs.map(d => d.data());
+      const got = await Promise.all(parts.map(p => db.collection(collection).where('workerId', '==', workerId).where('date', 'in', p).get()));
+      return got.flatMap(x => x.docs.map(d => d.data()));
     }catch(e){
-      console.warn('Month query needs the epx_log index (workerId + date); using the slower way.', e && e.message);
-      const snap = await db.collection('epx_log').where('workerId', '==', workerId).get();
-      return snap.docs.map(d => d.data()).filter(x => x.date >= fromD && x.date <= toD);
+      if(e && e.code !== 'failed-precondition' && e.code !== 'invalid-argument') throw e;
+      const snap = await db.collection(collection).where('workerId', '==', workerId).get();
+      return snap.docs.map(d => d.data()).filter(x => dates.includes(x.date));
     }
+  }
+  const datesBetween = (from, to) => { const a = []; for(let d = from; d <= to; d = addDaysStr(d, 1)) a.push(d); return a; };
+  // What this phone has already read about the worker using it. A finished
+  // month hardly changes; this month is read again after five minutes, or at
+  // once after a clock-in or clock-out on this phone.
+  const _mine = {};
+  const mineFresh = (k, ms) => _mine[k] && Date.now() - _mine[k].at < ms ? _mine[k].v : null;
+  const mineSet = (k, v) => { _mine[k] = { at: Date.now(), v }; return v; };
+  function forgetMine(){ Object.keys(_mine).forEach(k => delete _mine[k]); }
+  async function myMonth(workerId, ym, from, to){
+    const k = 'month|' + workerId + '|' + ym, past = ym < shiftDateStr().slice(0, 7), had = mineFresh(k, past ? 1800000 : 300000);
+    if(had) return had;
+    const dates = datesBetween(from, to), log = await myByDates('epx_log', workerId, dates);
+    // Remarks and excuses are filed under worker and date.
+    const byKey = async col => {
+      const keys = dates.map(d => lateKey(workerId, d)), parts = []; for(let i = 0; i < keys.length; i += 30) parts.push(keys.slice(i, i + 30));
+      const m = {}; (await Promise.all(parts.map(p => db.collection(col).where(firebase.firestore.FieldPath.documentId(), 'in', p).get()))).forEach(x => x.docs.forEach(d => { m[d.id.split('__').pop()] = d.data(); })); return m;
+    };
+    const soft = p => p.catch(e => { console.error('remarks or excuses not read:', e); return {}; });
+    const [remarks, excused] = await Promise.all([soft(byKey('epx_att_remark')), soft(byKey('epx_late_exception'))]);
+    return mineSet(k, { log, remarks, excused });
   }
   async function renderMyAttendance(body, worker, onBack, ym){
     const now = shiftDateStr();
@@ -2096,17 +2129,17 @@
     document.getElementById('ma-prev').onclick = () => renderMyAttendance(body, worker, onBack, shiftYm(-1));
     document.getElementById('ma-next').onclick = () => renderMyAttendance(body, worker, onBack, shiftYm(1));
     const out = document.getElementById('ma-body');
-    let entries = [], shifts = [], rcfg = {}, allW = [], ov = {};
+    let mm = null, shifts = [], rcfg = {}, allW = [], ov = {};
     try{
-      [entries, shifts, rcfg, allW, ov] = await Promise.all([
+      [mm, shifts, rcfg, allW, ov] = await Promise.all([
         // The one-document worker directory the clock-in page uses (1 read),
         // not every worker's own document (one read each).
-        getMyLogForMonth(worker.id, fromD, toD), getRosterShifts(), getRosterConfig(), getWorkersForClock(), getRosterOverrides(ym)
+        myMonth(worker.id, ym, fromD, toD < now ? toD : now), getRosterShifts(), getRosterConfig(), getWorkersLight(), getRosterOverrides(ym)
       ]);
     }catch(e){ out.innerHTML = `<div class="empty">Could not load: ${escapeHtml(e.message || String(e))}</div>`; return; }
     const me = allW.find(w => w.id === worker.id) || worker;
     const byDate = {};
-    groupEntriesByNameDate(entries.filter(x => x.workerId === worker.id)).forEach(g => { byDate[g.date] = g; });
+    groupEntriesByNameDate(mm.log.filter(x => x.workerId === worker.id)).forEach(g => { byDate[g.date] = g; });
     const shiftOn = d => me.onRoster ? shiftForWorkerOn(me, d, rcfg || {}, shifts, allW, ov) : shiftFromWorkStart(me, d);
     // Every day of the month up to today: days with a clock record, and
     // scheduled working days with none (absent). Rest days with no record
@@ -2126,12 +2159,8 @@
       r.noOut = !!(r.clockIn && !r.clockOut && d < now);
       rows.push(r);
     }
-    const [remarks] = await Promise.all([
-      getMyRemarks(worker.id, fromD, toD),
-      Promise.all(rows.filter(r => r.late > 0).map(async r => {
-        try{ const x = await db.collection('epx_late_exception').doc(lateKey(worker.id, r.date)).get(); r.excused = x.exists; }catch(e){}
-      }))
-    ]);
+    const remarks = mm.remarks;
+    rows.forEach(r => { if(r.late > 0) r.excused = !!mm.excused[r.date]; });
     const lateOpen = rows.filter(r => r.late > 0 && !r.excused);
     const lateMins = lateOpen.reduce((a, r) => a + r.late, 0);
     const workedMins = rows.reduce((a, r) => a + (r.worked || 0), 0);
@@ -2192,26 +2221,39 @@
       cell.querySelector('[data-ma-cancel]').onclick = () => renderMyAttendance(body, worker, onBack, ym);
       cell.querySelector('[data-ma-save]').onclick = async function(){
         this.disabled = true; this.textContent = 'Saving…';
-        try{ await saveAttRemark(worker, d, ta.value.trim()); renderMyAttendance(body, worker, onBack, ym); }
+        try{ const text = ta.value.trim(); await saveAttRemark(worker, d, text); if(text) remarks[d] = { workerId: worker.id, date: d, text: text.slice(0, 500) }; else delete remarks[d]; renderMyAttendance(body, worker, onBack, ym); }
         catch(e){ this.disabled = false; this.textContent = 'Save remark'; alert('Could not save: ' + (e.message || e)); }
       };
     });
   }
-  // The worker's own remarks for a month, read by document id so only their
-  // own are fetched (one small read per day that has one is avoided by a
-  // single query on their id).
-  async function getMyRemarks(workerId, fromD, toD){
-    try{
-      const snap = await db.collection('epx_att_remark').where('workerId', '==', workerId).get();
-      const map = {}; snap.docs.forEach(d => { const x = d.data(); if(x.date >= fromD && x.date <= toD) map[x.date] = x; }); return map;
-    }catch(e){ return {}; }
+  // The last 30 days, which covers every claim a worker can still make. Older
+  // ones are read only when asked for.
+  async function myOutsource(worker, all){
+    const k = 'out|' + worker.id, had = mineFresh(k, 120000);
+    if(had && (had.all || !all)) return had;
+    let rows;
+    if(all) rows = (await db.collection('epx_outsource').where('workerId', '==', worker.id).get()).docs.map(d => d.data());
+    else rows = await myByDates('epx_outsource', worker.id, datesBetween(addDaysStr(shiftDateStr(), -29), shiftDateStr()));
+    rows.sort((a, b) => String(b && b.submittedAt || '').localeCompare(String(a && a.submittedAt || '')));
+    return mineSet(k, { rows, all: !!all });
   }
-
-  async function renderMySubmissions(worker){
-    const mine = await getOutsourceForWorker(worker.id);
-    if(mine.length === 0) return '<div style="font-size:12.5px;color:var(--muted);">No submissions yet.</div>';
+  // Fills the box, with a way to see older ones.
+  async function showMySubmissions(el, worker, all){
+    try{
+      const m = await myOutsource(worker, all);
+      if(!el.isConnected) return;
+      el.innerHTML = mySubmissionsHtml(m.rows, m.all) + (m.all ? '' : '<button class="btn btn-ghost btn-sm" data-os-older style="width:auto;">Show older · Lihat yang lama</button>');
+      const b = el.querySelector('[data-os-older]');
+      if(b) b.onclick = () => { b.disabled = true; b.textContent = 'Loading…'; showMySubmissions(el, worker, true); };
+    }catch(e){
+      console.error('Could not load past submissions:', e);
+      if(el.isConnected) el.innerHTML = '<div style="font-size:12.5px;color:var(--red);">Couldn\'t load your past submissions. Try again shortly. · Cuba lagi sebentar.</div>';
+    }
+  }
+  function mySubmissionsHtml(mine, all){
+    if(mine.length === 0) return `<div style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">${all ? 'No submissions yet.' : 'None in the last 30 days. · Tiada dalam 30 hari lepas.'}</div>`;
     const statusColor = s => s === 'approved' ? 'var(--green)' : s === 'rejected' ? 'var(--red)' : 'var(--amber)';
-    return mine.slice(0, 10).map(r => `
+    return (all ? mine.slice(0, 40) : mine).map(r => `
       <div style="padding:10px 12px;border:1px solid var(--line);border-radius:10px;margin-bottom:8px;">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <span style="font-size:12.5px;font-weight:600;color:var(--ink);">${r.date} &middot; ${r.startTime}–${r.endTime} (${r.hours}h)</span>
@@ -2268,13 +2310,7 @@
       // through an admin. Nothing in the future either.
       document.getElementById('os-date').min = addDaysStr(shiftDateStr(), -OUTSOURCE_BACK_DAYS);
       document.getElementById('os-date').max = shiftDateStr();
-      renderMySubmissions(worker)
-        .then(html => { const el = document.getElementById('os-mine'); if(el) el.innerHTML = html; })
-        .catch(err => {
-          console.error('Could not load past submissions:', err);
-          const el = document.getElementById('os-mine');
-          if(el) el.innerHTML = `<div style="font-size:12.5px;color:var(--red);">Couldn't load your past submissions. Pull down to refresh, or try again shortly.</div>`;
-        });
+      showMySubmissions(document.getElementById('os-mine'), worker, false);
       document.getElementById('os-submit').onclick = async function(){
         const date = document.getElementById('os-date').value;
         const start = document.getElementById('os-start').value;
@@ -2307,7 +2343,8 @@
         };
         const ok = await saveOutsourceRequest(req);
         if(ok){
-          const mineHtml = await renderMySubmissions(worker);
+          // Shown from what is already here, not read again.
+          const k = 'out|' + worker.id, had = _mine[k] && _mine[k].v; if(had) had.rows.unshift(req);
           body.innerHTML = `
             <div class="confirm">
               <div class="mark">&#10003;</div>
@@ -2317,8 +2354,9 @@
             </div>
             <div style="margin-top:24px;">
               <div style="font-size:12.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.4px;margin-bottom:10px;">My Submissions</div>
-              <div>${mineHtml}</div>
+              <div id="os-mine"></div>
             </div>`;
+          showMySubmissions(document.getElementById('os-mine'), worker, false);
         } else {
           this.disabled = false; this.textContent = 'Submit for Approval';
           msg.style.color = 'var(--red)'; msg.textContent = 'Could not submit — check your connection and try again.';
@@ -2465,8 +2503,8 @@
   const ADV_STATUS = { pending: ['Pending · Menunggu', 'var(--amber-dark)'], approved: ['Approved · Diluluskan', 'var(--green)'], rejected: ['Rejected · Ditolak', 'var(--red)'] };
   async function advanceListHtml(worker){
     try{
-      const snap = await db.collection(ADVANCE_COLLECTION).where('workerId', '==', worker.id).get();
-      const mine = snap.docs.map(d => d.data()).sort((a, b) => String(b.submittedAt).localeCompare(String(a.submittedAt)));
+      const k = 'adv|' + worker.id;
+      const mine = mineFresh(k, 120000) || mineSet(k, (await db.collection(ADVANCE_COLLECTION).where('workerId', '==', worker.id).get()).docs.map(d => d.data()).sort((a, b) => String(b.submittedAt).localeCompare(String(a.submittedAt))));
       if(!mine.length) return '<div style="font-size:12.5px;color:var(--muted);">No advance requests yet. · Tiada permohonan lagi.</div>';
       return mine.slice(0, 10).map(r => { const st = ADV_STATUS[r.status] || ADV_STATUS.pending; return `
         <div style="padding:10px 12px;border:1px solid var(--line);border-radius:10px;margin-bottom:8px;">
@@ -2512,8 +2550,10 @@
       this.disabled = true; this.textContent = 'Submitting…'; msg.textContent = '';
       const id = uid();
       try{
-        await db.collection(ADVANCE_COLLECTION).doc(id).set({ id, workerId: worker.id, name: worker.name, amount, reason,
-          status: 'pending', submittedAt: new Date().toISOString(), reviewedAt: null, reviewedBy: null, reviewRemark: null, paidPv: null });
+        const req = { id, workerId: worker.id, name: worker.name, amount, reason,
+          status: 'pending', submittedAt: new Date().toISOString(), reviewedAt: null, reviewedBy: null, reviewRemark: null, paidPv: null };
+        await db.collection(ADVANCE_COLLECTION).doc(id).set(req);
+        const had = _mine['adv|' + worker.id]; if(had) had.v.unshift(req);
       }catch(e){
         console.error('advance submit failed:', e);
         this.disabled = false; this.textContent = 'Submit for Approval · Hantar';
@@ -2984,6 +3024,7 @@
         this.textContent = 'Saving…';
         const ok = await appendLog(entry);
         if(ok){
+          forgetMine();
           body.innerHTML = `
             <div class="confirm">
               <div class="mark ${selectedType==='out'?'out':''}">${selectedType==='out'?'&#10003;':'&#10003;'}</div>
@@ -6333,7 +6374,7 @@
       return;
     }
     // Only names are needed: the one-document list, unless another tab has the full one.
-    const workers = activeWorkers(_workerCache || await getWorkersForClock()).slice().sort((a, b) => a.name.localeCompare(b.name)), byId = {}; workers.forEach(w => { byId[w.id] = w; });
+    const workers = activeWorkers(await getWorkersLight()).slice().sort((a, b) => a.name.localeCompare(b.name)), byId = {}; workers.forEach(w => { byId[w.id] = w; });
     const call = p => slipCall(Object.assign({ password:_slipPass }, p)).then(r => { if(!r.ok && r.code === 'password'){ _slipPass = ''; renderPayslipAdmin(); } return r; });
     const said = r => ({ size:'the file is empty or over 8 MB', notpdf:'not a PDF', wait:'too many wrong passwords, wait 15 minutes', none:'the file is no longer in Drive' })[r && r.code] || (r && (r.message || r.code)) || 'no connection';
     // Payslips for a month usually go out at its end or early in the next.
@@ -7413,7 +7454,7 @@
     // Config and staff are loaded once for the whole session of this view —
     // only the month's overrides are re-read when paging.
     const [shifts, cfg, allW, customHols, jobRoles] = await Promise.all([
-      getRosterShifts(), getRosterConfig(), getWorkers(), getHolidays(), getJobRoles()
+      getRosterShifts(), getRosterConfig(), getWorkersLight(), getHolidays(), getJobRoles()
     ]);
     const rostered = allW.filter(x=>x.onRoster && isActiveWorker(x));
     const ovCache = {};
@@ -7466,13 +7507,25 @@
       document.getElementById('wr-prev').onclick = ()=>{ ym = shiftMonth(ym, -1); draw(); };
       document.getElementById('wr-next').onclick = ()=>{ ym = shiftMonth(ym, 1); draw(); };
       body.querySelectorAll('[data-wr-day]').forEach(cell=>{
-        cell.onclick = async ()=>{
-          const d = cell.dataset.wrDay;
+        const openDay = async team => {
+          const d = cell.dataset.wrDay, turn = body._wrTurn = (body._wrTurn || 0) + 1;
           const det0 = document.getElementById('wr-detail');
-          det0.innerHTML = `<div class="empty">Loading…</div>`;
-          // Attendance only exists for days that have happened.
-          const att = (d <= todayStr()) ? await attendanceMapFor(d) : null;
+          // Attendance only exists for days that have happened. Opening a day
+          // reads the worker's own; the whole team's only when asked for.
+          const been = d <= todayStr(), tk = 'team|' + d, teamMs = d < todayStr() ? 1800000 : 120000;
+          let att = been ? mineFresh(tk, teamMs) : null, own = null, bad = false;
+          if(been && !att){
+            det0.innerHTML = `<div class="empty">Loading…</div>`;
+            const mk = 'day|' + worker.id + '|' + d;
+            try{
+              if(team) att = mineSet(tk, await attendanceMapFor(d, true));
+              else own = mineFresh(mk, teamMs) || mineSet(mk, await attendanceMapFor(d, true, worker.id));
+            }catch(e){ console.error('attendance not read:', e); bad = true; }
+            if(body._wrTurn !== turn || !document.getElementById('wr-detail')) return;
+          }
           const mySh = shiftForWorkerOn(me, d, cfg, shifts, allW, ovs);
+          const myRec = (att || own || {})[worker.id], myLab = been && !bad && (myRec || (mySh && mySh.id !== 'OFF' && d < todayStr())) ? attendanceLabel(myRec && myRec.state) : null;
+          const myLate = myRec && mySh && mySh.id !== 'OFF' ? latenessMinutes(mySh, myRec.inTs) : null;
           const myGrp = groupForWorkerOn(me, d, cfg, allW);
 
           // Whole-team listing for that day, same order as the admin view:
@@ -7532,11 +7585,16 @@
                     ? `<div style="font-size:16px;font-weight:700;color:var(--amber-dark);margin-top:4px;">Rest day</div>`
                     : `<div style="font-size:16px;font-weight:700;color:var(--ink);margin-top:4px;">${escapeHtml(mySh.name)}</div>
                        <div style="font-size:13.5px;color:var(--ink);">${mySh.start} – ${mySh.end}</div>`}
+                ${myLab ? `<div style="font-size:12px;color:${myLab.color};font-weight:600;margin-top:4px;">${myLab.text}${myLate !== null ? ` &middot; ${lateLabel(myLate)}` : ''}</div>` : ''}
                 <div style="font-size:11px;color:var(--muted);margin-top:4px;">Group ${myGrp}</div>
               </div>
               ${(aBlock || bBlock) ? `<div style="margin-top:6px;">${aBlock}${bBlock}</div>` : `<div style="font-size:12.5px;color:var(--muted);margin-top:10px;">Nobody on shift this day.</div>`}
+              ${bad ? '<div style="font-size:12px;color:var(--red);margin-top:10px;">Could not load attendance. Try again shortly. · Cuba lagi sebentar.</div>' : ''}
+              ${been && !att ? '<button class="btn btn-ghost btn-sm" id="wr-team" style="width:100%;margin-top:12px;">See who came · Lihat kehadiran</button>' : ''}
             </div>`;
+          const tb = document.getElementById('wr-team'); if(tb) tb.onclick = () => openDay(true);
         };
+        cell.onclick = () => openDay(false);
       });
     };
     await draw();
