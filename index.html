@@ -615,6 +615,30 @@
   @media (prefers-reduced-motion: reduce){
     .pulse{animation:none;}
   }
+  /* Payslips */
+  .sl-top{display:grid; grid-template-columns:170px 1fr; gap:12px; align-items:end;}
+  .sl-top .field{margin:0; min-width:0;} .sl-top select,.sl-top input{width:100%; height:46px; box-sizing:border-box;} .sl-top input[type=file]{padding:9px 10px; font-size:13px;}
+  .sl-file{display:grid; grid-template-columns:22px 1fr; gap:4px 10px; padding:12px 0; border-top:1px solid var(--line);}
+  .sl-file .ic{font-size:15px; line-height:20px; text-align:center;} .sl-file .fn{font-size:12.5px; line-height:20px; color:var(--muted); overflow-wrap:anywhere;}
+  .sl-file .bd{grid-column:2; min-width:0;} .sl-file select{width:100%; height:40px; box-sizing:border-box;} .sl-file .nt{font-size:12px; line-height:1.45; margin-top:5px;}
+  .sl-tiles{display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-bottom:12px;}
+  .sl-tile{border:1px solid var(--line); border-radius:10px; padding:10px 12px;} .sl-tile b{display:block; font-family:'Space Grotesk',sans-serif; font-size:21px; line-height:1.15; color:var(--ink);} .sl-tile span{font-size:11.5px; color:var(--muted);}
+  .sl-bar{display:grid; grid-template-columns:1fr 160px; gap:8px; margin-bottom:6px;} .sl-bar input,.sl-bar select{width:100%; height:42px; box-sizing:border-box;} .sl-bar input{padding:0 14px; border:1.5px solid var(--line); border-radius:10px; font:inherit; font-size:14px; color:var(--ink); background:#fff;}
+  .sl-foot{display:flex; align-items:center; gap:10px; border-top:1px solid var(--line); padding-top:12px; margin-top:4px;} .sl-foot .btn{flex:none; margin:0;} .sl-foot .help{margin:0;}
+  .sl-row{display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px 12px; align-items:center; padding:11px 0; border-top:1px solid var(--line);}
+  .sl-row .nm{font-size:13.5px; font-weight:600; line-height:1.35; color:var(--ink); overflow-wrap:anywhere;} .sl-row .st{font-size:12px; line-height:1.4; color:var(--muted); margin-top:1px;}
+  .sl-row .ac{display:flex; gap:6px; justify-content:flex-end;} .sl-row .ac .btn{height:34px; padding:0 11px; margin:0; width:auto; white-space:nowrap;}
+  .sl-pin{display:flex; justify-content:space-between; align-items:center; gap:12px; padding:8px 0; border-top:1px solid var(--line); font-size:13.5px;}
+  .sl-pin b{font-family:'IBM Plex Mono',monospace; font-size:16px; letter-spacing:3px;}
+  #slip-modal{position:fixed; inset:0; z-index:9000; background:#E4E8F0; display:flex; flex-direction:column;}
+  #slip-modal .hd{flex:none; display:flex; align-items:center; gap:8px; background:#fff; border-bottom:1px solid var(--line); padding:calc(10px + env(safe-area-inset-top)) 14px 10px;}
+  #slip-modal .tt{flex:1; min-width:0;} #slip-modal .tt b{display:block; font-family:'Space Grotesk',sans-serif; font-size:15px; line-height:1.25; color:var(--ink); overflow-wrap:anywhere;} #slip-modal .tt span{font-size:12px; color:var(--muted);}
+  #slip-modal .hd .btn{height:38px; padding:0 14px; margin:0; width:auto; display:inline-flex; align-items:center; white-space:nowrap; text-decoration:none; box-sizing:border-box;}
+  #slip-modal .pg{flex:1; overflow:auto; -webkit-overflow-scrolling:touch; padding:14px 14px calc(20px + env(safe-area-inset-bottom));}
+  #slip-modal canvas{display:block; width:100%; max-width:800px; margin:0 auto 12px; background:#fff; box-shadow:0 1px 6px rgba(20,33,61,.18);}
+  .slip-item{display:flex; align-items:center; gap:12px; width:100%; padding:14px 16px; margin-bottom:8px; background:#fff; border:1.5px solid var(--line); border-radius:12px; font:inherit; text-align:left; cursor:pointer; color:var(--ink);}
+  .slip-item b{flex:1; font-size:15px;} .slip-item span:last-child{font-size:13px; font-weight:600; color:var(--green); white-space:nowrap;}
+  @media(max-width:560px){ .sl-top{grid-template-columns:1fr;} .sl-bar{grid-template-columns:1fr 128px;} .sl-tile{padding:9px 10px;} .sl-row.has{grid-template-columns:1fr;} .sl-row.has .ac{justify-content:flex-start;} }
 </style>
 </head>
 <body>
@@ -707,7 +731,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-29d';
+  const APP_BUILD = '2026-12-29f';
   // The payslip script's address (ends in /exec). Not a secret. It is kept
   // here and not in Firebase, so nobody can point the PIN box somewhere else.
   const PAYSLIP_URL = 'https://script.google.com/macros/s/AKfycbxxQ-eQz8P8lVbDoM9wHXshPGiEfFkUzC2uW73GvgB81M1CinWAWkDLmIxNuOCHKGcQ6A/exec';
@@ -2328,29 +2352,34 @@
   }
   const openPdf = async bytes => (await pdfLib()).getDocument({ data: bytes.slice(), isEvalSupported:false }).promise;
   // Drawn inside the app: an installed iPhone app cannot open a PDF tab.
-  async function showSlip(box, res, title){
+  async function showSlip(res, title, sub){
+    const old = document.getElementById('slip-modal'); if(old) old._close();
     const bytes = slipBytes(res.data), file = new File([bytes], res.name, { type:'application/pdf' }), url = URL.createObjectURL(file);
-    if(box._slipUrl) URL.revokeObjectURL(box._slipUrl); box._slipUrl = url;
     const share = !!(navigator.canShare && navigator.canShare({ files:[file] }) && /iPhone|iPad|Android/i.test(navigator.userAgent));
-    box.innerHTML = `<div style="border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:12px;">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;"><b>${escapeHtml(title)}</b>
-        <span style="display:flex;gap:6px;">${share ? '<button class="btn btn-primary btn-sm" data-slip-share style="width:auto;">Save · Simpan</button>' : `<a class="btn btn-primary btn-sm" style="width:auto;text-decoration:none;" href="${url}" download="${escapeHtml(res.name)}">Save · Simpan</a>`}
-        <button class="btn btn-ghost btn-sm" data-slip-close>Close · Tutup</button></span></div>
-      <div data-slip-pages><div class="empty">Opening…</div></div></div>`;
-    box.querySelector('[data-slip-close]').onclick = () => { box.innerHTML = ''; URL.revokeObjectURL(url); };
-    const sh = box.querySelector('[data-slip-share]');
+    const m = document.createElement('div'); m.id = 'slip-modal';
+    m.innerHTML = `<div class="hd"><div class="tt"><b>${escapeHtml(title)}</b><span>${escapeHtml(sub || '')}</span></div>
+        ${share ? '<button class="btn btn-primary" data-slip-share>Save</button>' : `<a class="btn btn-primary" href="${url}" download="${escapeHtml(res.name)}">Save</a>`}
+        <button class="btn btn-ghost" data-slip-close>Close</button></div>
+      <div class="pg"><div class="empty">Opening…</div></div>`;
+    document.body.appendChild(m);
+    const was = document.body.style.overflow; document.body.style.overflow = 'hidden';
+    const esc = e => { if(e.key === 'Escape') m._close(); };
+    m._close = () => { document.removeEventListener('keydown', esc); document.body.style.overflow = was; URL.revokeObjectURL(url); m.remove(); };
+    document.addEventListener('keydown', esc);
+    m.querySelector('[data-slip-close]').onclick = m._close;
+    const sh = m.querySelector('[data-slip-share]');
     if(sh) sh.onclick = async () => { try{ await navigator.share({ files:[file] }); }catch(e){ if(e.name !== 'AbortError'){ const a = document.createElement('a'); a.href = url; a.download = res.name; a.click(); } } };
-    const pages = box.querySelector('[data-slip-pages]');
-    box.scrollIntoView({ behavior:'smooth', block:'start' });
+    const pages = m.querySelector('.pg');
     try{
       const pdf = await openPdf(bytes); pages.innerHTML = '';
+      const wide = Math.min(Math.max(pages.clientWidth - 28, 280), 800) * Math.min(window.devicePixelRatio || 1, 3);
       for(let i = 1; i <= Math.min(pdf.numPages, 10); i++){
-        const pg = await pdf.getPage(i), v0 = pg.getViewport({ scale:1 }), wide = Math.max(pages.clientWidth, 280) * Math.min(window.devicePixelRatio || 1, 3);
-        const v = pg.getViewport({ scale: Math.max(wide, 900) / v0.width }), c = document.createElement('canvas');
-        c.width = v.width; c.height = v.height; c.style.cssText = 'width:100%;display:block;border:1px solid var(--line);margin-bottom:8px;background:#fff;';
+        const pg = await pdf.getPage(i), v0 = pg.getViewport({ scale:1 });
+        const v = pg.getViewport({ scale: Math.max(wide, 1200) / v0.width }), c = document.createElement('canvas');
+        c.width = v.width; c.height = v.height;
         pages.appendChild(c); await pg.render({ canvasContext: c.getContext('2d'), viewport: v }).promise;
       }
-    }catch(e){ console.error('payslip not drawn:', e); pages.innerHTML = '<div class="empty">Could not show it here. Press Save to open it. · Tekan Simpan untuk buka.</div>'; }
+    }catch(e){ console.error('payslip not drawn:', e); pages.innerHTML = '<div class="empty">Could not show it here. Press Save to open it. · Tekan Save untuk buka.</div>'; }
   }
   function renderMyPayslips(body, worker, onBack){
     const $p = id => document.getElementById(id);
@@ -2360,8 +2389,8 @@
       <div id="ps-main"><div class="field"><label>Payslip PIN (6 digits) · PIN slip gaji</label>
         <input type="password" id="ps-pin" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="••••••" style="letter-spacing:6px;"></div>
         <button class="btn btn-primary" id="ps-go">Open · Buka</button>
-        <div style="font-size:12px;color:var(--muted);margin-top:10px;">Not your login password. Ask your admin if you have no PIN, and never share it. · Bukan kata laluan log masuk. Jangan kongsi PIN anda.</div></div>
-      <div id="ps-msg" style="margin-top:10px;font-size:13px;color:var(--red);"></div><div id="ps-view"></div>`;
+        <div style="font-size:12px;color:var(--muted);margin-top:10px;">First time: use the starting PIN from your admin, then choose your own. Not your login password. · Kali pertama: guna PIN permulaan daripada admin, kemudian pilih PIN anda sendiri. Bukan kata laluan log masuk.</div></div>
+      <div id="ps-msg" style="margin-top:10px;font-size:13px;color:var(--red);"></div>`;
     $p('ps-back').onclick = e => { e.preventDefault(); onBack(); };
     const WHY = { nopin:'You have no payslip PIN yet. Ask your admin. · Anda belum ada PIN. Sila minta admin.', locked:'Locked after too many wrong PINs. Ask your admin for a new one. · Dikunci. Sila minta PIN baru daripada admin.',
       none:'That payslip is no longer there. Ask your admin. · Slip gaji ini tiada lagi. Sila tanya admin.' };
@@ -2374,17 +2403,51 @@
       this.disabled = true; this.textContent = 'Opening…'; msg.textContent = '';
       let r; try{ r = await slipCall({ action:'myList', workerId: worker.id, pin }); }catch(e){ r = null; }
       if(!$p('ps-main')) return;
+      if(r && r.code === 'change'){ choosePin(pin, true); return; }
       if(!r || !r.ok){ this.disabled = false; this.textContent = 'Open · Buka'; $p('ps-pin').value = ''; msg.textContent = r ? why(r) : FAIL; return; }
-      $p('ps-main').innerHTML = r.list.length ? r.list.map(x => `<button class="btn btn-ghost" data-slip="${escapeHtml(x.month)}" style="width:100%;padding:14px;margin-bottom:8px;display:flex;justify-content:space-between;"><span>📄 ${slipMonth(x.month)}</span><span>View · Lihat</span></button>`).join('')
+      showList(r, pin);
+    };
+    function showList(r, pin){
+      const msg = $p('ps-msg'); msg.textContent = '';
+      $p('ps-main').innerHTML = r.list.length ? r.list.map(x => `<button class="slip-item" data-slip="${escapeHtml(x.month)}"><span>📄</span><b>${slipMonth(x.month)}</b><span>View · Lihat</span></button>`).join('')
         : '<div class="empty">No payslips yet. · Tiada slip gaji lagi.</div>';
+      $p('ps-main').insertAdjacentHTML('beforeend', '<a class="backlink" href="#" id="ps-change" style="display:inline-block;margin-top:10px;">Change my PIN · Tukar PIN</a>');
+      $p('ps-change').onclick = e => { e.preventDefault(); choosePin(pin, false); };
       $p('ps-main').querySelectorAll('[data-slip]').forEach(b => b.onclick = async () => {
         if(b.disabled) return; const t = b.lastElementChild; b.disabled = true; t.textContent = 'Opening…'; msg.textContent = '';
         let f; try{ f = await slipCall({ action:'myFile', workerId: worker.id, pin, month: b.dataset.slip }); }catch(e){ f = null; }
         b.disabled = false; t.textContent = 'View · Lihat';
-        if(!$p('ps-view')) return;
-        if(f && f.ok) await showSlip($p('ps-view'), f, slipMonth(b.dataset.slip)); else msg.textContent = f ? why(f) : FAIL;
+        if(!$p('ps-main')) return;
+        if(f && f.ok) await showSlip(f, slipMonth(b.dataset.slip), worker.name); else msg.textContent = f ? why(f) : FAIL;
       });
-    };
+    }
+    // The office only ever knows the starting PIN, never the one chosen here.
+    function choosePin(old, first){
+      const msg = $p('ps-msg'); msg.textContent = '';
+      const box = (id, label) => `<div class="field"><label>${label}</label><input type="password" id="${id}" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="••••••" style="letter-spacing:6px;"></div>`;
+      $p('ps-main').innerHTML = `<div style="font-weight:700;font-size:16px;margin-bottom:4px;">Choose your own PIN · Pilih PIN anda</div>
+        <div style="font-size:13px;color:var(--muted);margin-bottom:14px;">6 numbers that only you know. Your admin cannot see it. · 6 nombor yang hanya anda tahu. Admin tidak boleh melihatnya.</div>
+        ${box('ps-new', 'New PIN · PIN baru')}${box('ps-again', 'Same PIN again · Ulang PIN')}
+        <button class="btn btn-primary" id="ps-set">Save my PIN · Simpan PIN</button>${first ? '' : '<button class="btn btn-ghost" id="ps-cancel" style="margin-top:8px;">Cancel · Batal</button>'}`;
+      const list = async pin => { let r; try{ r = await slipCall({ action:'myList', workerId: worker.id, pin }); }catch(e){ r = null; } if(!$p('ps-main')) return; if(r && r.ok){ showList(r, pin); return true; } renderMyPayslips(body, worker, onBack); $p('ps-msg').textContent = r ? why(r) : FAIL; };
+      if($p('ps-cancel')) $p('ps-cancel').onclick = function(){ this.disabled = true; list(old); };
+      $p('ps-new').focus();
+      $p('ps-new').onkeydown = e => { if(e.key === 'Enter') $p('ps-again').focus(); };
+      $p('ps-again').onkeydown = e => { if(e.key === 'Enter') $p('ps-set').click(); };
+      $p('ps-set').onclick = async function(){
+        const a = $p('ps-new').value.trim(), b = $p('ps-again').value.trim();
+        const say = t => { msg.textContent = t; };
+        if(!/^\d{6}$/.test(a)){ say('The PIN is 6 numbers. · PIN ialah 6 nombor.'); return; }
+        if(a !== b){ $p('ps-again').value = ''; say('The two PINs are not the same. · Dua PIN ini tidak sama.'); return; }
+        this.disabled = true; this.textContent = 'Saving…'; say('');
+        let r; try{ r = await slipCall({ action:'setPin', workerId: worker.id, pin: old, newPin: a }); }catch(e){ r = null; }
+        if(!$p('ps-set')) return;
+        if(r && r.ok){ if(await list(a)){ $p('ps-msg').innerHTML = '<b style="color:var(--green);">✓ PIN saved. Use it next time. · PIN disimpan.</b>'; } return; }
+        this.disabled = false; this.textContent = 'Save my PIN · Simpan PIN';
+        // The save may have gone through even when the answer was lost.
+        say(!r ? FAIL + ' If it still fails, go back and open with your new PIN.' : r.code === 'weak' ? 'Too easy to guess. Choose another. · Terlalu mudah diteka. Pilih yang lain.' : r.code === 'same' ? 'Choose a PIN different from the old one. · Pilih PIN yang berbeza daripada yang lama.' : why(r));
+      };
+    }
   }
 
   // =========================================================
@@ -6275,52 +6338,62 @@
     // Payslips for a month usually go out at its end or early in the next.
     const now = myToday(), first = Number(now.slice(8)) <= 20 ? addDaysStr(now.slice(0, 8) + '01', -1).slice(0, 7) : now.slice(0, 7);
     const opts = []; { let [y, m] = now.slice(0, 7).split('-').map(Number); for(let i = 0; i < 24; i++){ opts.push(y + '-' + String(m).padStart(2, '0')); if(--m < 1){ m = 12; y--; } } }
-    el.innerHTML = `<div class="card"><h3>Payslips</h3>
-        <div class="field"><label>Month</label><select id="sl-month">${opts.map(o => `<option value="${o}"${o === first ? ' selected' : ''}>${slipMonth(o)}</option>`).join('')}</select></div>
-        <div class="field"><label>Choose the PDFs, one per worker</label><input type="file" id="sl-files" accept="application/pdf,.pdf" multiple></div>
-        <div class="help">Name each file like <b>ALI - December 2026.pdf</b>. The full name is safest. Nothing is uploaded until you check the list and press Upload.</div>
+    el.innerHTML = `<div class="card"><h3>Upload payslips</h3>
+        <div class="sl-top"><div class="field"><label>Month</label><select id="sl-month">${opts.map(o => `<option value="${o}"${o === first ? ' selected' : ''}>${slipMonth(o)}</option>`).join('')}</select></div>
+          <div class="field"><label>PDF files, one per worker</label><input type="file" id="sl-files" accept="application/pdf,.pdf" multiple></div></div>
+        <div class="help" style="margin:10px 0 0;">Name each file like <b>ALI - December 2026.pdf</b>. Nothing is sent until you check the list and press Upload.</div>
         <div id="sl-list"></div></div>
-      <div class="card"><h3 id="sl-h">Who has a payslip</h3><div id="sl-status"><div class="empty">Loading…</div></div><div id="sl-view"></div></div>`;
+      <div class="card"><h3 id="sl-h">Payslips</h3><div id="sl-view"></div><div id="sl-tiles"></div>
+        <div class="sl-bar"><input type="text" id="sl-q" placeholder="Search name…"><select id="sl-f"><option value="">All workers</option><option value="yes">Uploaded</option><option value="no">Not uploaded</option><option value="unseen">Not opened yet</option><option value="start">Own PIN not set yet</option><option value="pin">PIN locked or none</option></select></div>
+        <div id="sl-status"><div class="empty">Loading…</div></div><div id="sl-foot"></div></div>`;
     let st = null, files = [], busy = false;
     const month = () => $s('sl-month').value;
     async function load(){
-      const m = month(); $s('sl-h').textContent = 'Payslips for ' + slipMonth(m); $s('sl-status').innerHTML = '<div class="empty">Loading…</div>'; st = null;
+      const m = month(); $s('sl-h').textContent = slipMonth(m); $s('sl-tiles').innerHTML = $s('sl-foot').innerHTML = ''; $s('sl-status').innerHTML = '<div class="empty">Loading…</div>'; st = null;
       let r; try{ r = await call({ action:'status', month:m }); }catch(e){ r = null; }
       if(!$s('sl-status') || month() !== m) return;
       if(!r || !r.ok){ $s('sl-status').innerHTML = `<div class="banner banner-err">Could not load: ${escapeHtml(said(r))}.</div>`; return; }
       st = r; drawStatus(); if(files.length) drawFiles();
     }
     function drawStatus(){
-      const have = workers.filter(w => st.files[w.id]), noPin = workers.filter(w => !st.pins[w.id]);
-      $s('sl-status').innerHTML = `<div style="font-size:13px;margin-bottom:10px;"><b>${have.length}</b> of ${workers.length} uploaded &middot; <b>${have.filter(w => st.files[w.id].seen).length}</b> opened by the worker &middot; <b>${noPin.length}</b> without a PIN</div>
-        ${noPin.length ? `<button class="btn btn-amber btn-sm" id="sl-pins" style="width:auto;margin-bottom:12px;">Make PINs for the ${noPin.length} without one</button>` : ''}
-        <div style="overflow-x:auto;"><table class="logtable"><thead><tr><th>Worker</th><th>Payslip</th><th>PIN</th></tr></thead><tbody>${workers.map(w => { const f = st.files[w.id], p = st.pins[w.id]; return `<tr>
-          <td>${escapeHtml(w.name)}</td>
-          <td>${f ? `<b style="color:var(--green);font-size:12px;">Uploaded</b> <span style="font-size:11px;color:var(--muted);">${advDay(f.at)}</span><div style="font-size:11px;color:var(--muted);">${f.seen ? 'Opened ' + advDay(f.seen) : 'Not opened yet'}</div>
-            <div style="display:flex;gap:6px;margin-top:5px;"><button class="btn btn-ghost btn-sm" data-sl-view="${escapeHtml(w.id)}">View</button><button class="btn btn-ghost btn-sm" data-sl-del="${escapeHtml(w.id)}" style="color:var(--red);">Remove</button></div>` : '<span style="color:var(--muted);font-size:12px;">None</span>'}</td>
-          <td><span style="font-size:11.5px;font-weight:600;color:${p === 'set' ? 'var(--green)' : p === 'locked' ? 'var(--red)' : 'var(--muted)'};">${p === 'set' ? 'Set' : p === 'locked' ? 'Locked' : 'None'}</span><br><button class="btn btn-ghost btn-sm" data-sl-pin="${escapeHtml(w.id)}" style="margin-top:5px;">New PIN</button></td></tr>`; }).join('')}</tbody></table></div>`;
+      if(!st) return;
+      const have = workers.filter(w => st.files[w.id]), noPin = workers.filter(w => !st.pins[w.id]), seen = have.filter(w => st.files[w.id].seen);
+      const tile = (n, t) => `<div class="sl-tile"><b>${n}</b><span>${t}</span></div>`;
+      $s('sl-tiles').innerHTML = `<div class="sl-tiles">${tile(`${have.length} / ${workers.length}`, 'Uploaded')}${tile(`${seen.length} / ${have.length}`, 'Opened')}${tile(noPin.length, 'Without a PIN')}</div>
+        ${noPin.length ? `<button class="btn btn-amber" id="sl-pins" style="margin-bottom:12px;">Make PINs for the ${noPin.length} without one</button>` : ''}`;
+      const q = $s('sl-q').value.trim().toLowerCase(), f = $s('sl-f').value;
+      const show = workers.filter(w => { const x = st.files[w.id], p = st.pins[w.id];
+        return (!q || w.name.toLowerCase().includes(q)) && (!f || (f === 'yes' && x) || (f === 'no' && !x) || (f === 'unseen' && x && !x.seen) || (f === 'pin' && (!p || p === 'locked')) || (f === 'start' && p === 'set')); });
+      $s('sl-status').innerHTML = show.length ? show.map(w => { const x = st.files[w.id], p = st.pins[w.id], id = escapeHtml(w.id);
+        const pin = p === 'locked' ? ' &middot; <b style="color:var(--red);">PIN locked</b>' : p === 'own' ? ' &middot; Own PIN' : p ? (st.version >= 2 ? ' &middot; Starting PIN' : '') : ' &middot; <b style="color:var(--amber-dark);">No PIN</b>';
+        return `<div class="sl-row${x ? ' has' : ''}"><div style="min-width:0;"><div class="nm">${escapeHtml(w.name)}</div>
+            <div class="st">${x ? `<b style="color:var(--green);">✓ Uploaded</b> ${advDay(x.at)} &middot; ${x.seen ? 'Opened ' + advDay(x.seen) : 'Not opened yet'}` : 'No payslip'}${pin}</div></div>
+          <div class="ac">${x ? `<button class="btn btn-ghost btn-sm" data-sl-view="${id}">View</button><button class="btn btn-ghost btn-sm" data-sl-del="${id}" style="color:var(--red);">Remove</button>` : ''}<button class="btn btn-ghost btn-sm" data-sl-pin="${id}">New PIN</button></div></div>`; }).join('')
+        : '<div class="empty">No workers match.</div>';
+      $s('sl-foot').innerHTML = noPin.length < workers.length ? '<div class="sl-foot"><button class="btn btn-ghost btn-sm" id="sl-newall" style="width:auto;">New PINs for everyone</button><span class="help">Only if the printed PINs were lost.</span></div>' : '';
+      if($s('sl-newall')) $s('sl-newall').onclick = async function(){ if(busy || !await uiConfirm(`Make new PINs for all ${workers.length} workers?\n\nEvery PIN stops working, including the ones workers chose themselves. The new starting PINs are shown once.`)) return; this.disabled = true; this.textContent = 'Making…'; try{ await makePins(workers, false); }catch(e){ await uiNote('Could not connect. Try again.'); await load(); } };
       const on = (k, fn) => $s('sl-status').querySelectorAll(`[data-sl-${k}]`).forEach(b => b.onclick = async () => { if(b.disabled || busy) return; const t = b.textContent; b.disabled = true; b.textContent = '…'; try{ await fn(byId[b.getAttribute('data-sl-' + k)]); }catch(e){ await uiNote('Could not connect. Try again.'); } b.disabled = false; b.textContent = t; });
-      on('view', async w => { const m = month(), r = await call({ action:'view', workerId:w.id, month:m }); if(r.ok) await showSlip($s('sl-view'), r, w.name + ' · ' + slipMonth(m)); else await uiNote('Could not open it: ' + said(r) + '.'); });
+      on('view', async w => { const m = month(), r = await call({ action:'view', workerId:w.id, month:m }); if(r.ok) await showSlip(r, w.name, slipMonth(m)); else await uiNote('Could not open it: ' + said(r) + '.'); });
       on('del', async w => { const m = month(); if(!await uiConfirm(`Remove the ${slipMonth(m)} payslip of ${w.name}?\n\nThe worker will no longer see it. The file goes to your Google Drive trash.`)) return;
         const r = await call({ action:'remove', workerId:w.id, month:m }); if(!r.ok){ await uiNote('Could not remove it: ' + said(r) + '.'); return; } await logAudit('remove_payslip', 'payslip', w.id, `Removed the ${slipMonth(m)} payslip of ${w.name}`); await load(); });
-      on('pin', async w => { if(!await uiConfirm(st.pins[w.id] ? `Give ${w.name} a new payslip PIN? The old one stops working.` : `Make a payslip PIN for ${w.name}?`)) return; await makePins([w], false); });
+      on('pin', async w => { if(!await uiConfirm(st.pins[w.id] ? `Give ${w.name} a new starting PIN?\n\nThe old one stops working. They will choose their own PIN when they use it.` : `Make a payslip PIN for ${w.name}?`)) return; await makePins([w], false); });
       const all = $s('sl-pins'); if(all) all.onclick = async () => { if(busy || !await uiConfirm(`Make a payslip PIN for ${noPin.length} worker${noPin.length === 1 ? '' : 's'}?\n\nThe PINs are shown once, to print and hand out one by one.`)) return; all.disabled = true; all.textContent = 'Making…'; try{ await makePins(noPin, true); }catch(e){ await uiNote('Could not connect. Try again.'); await load(); } };
     }
     async function makePins(list, onlyMissing){
       const r = await call({ action:'newPins', workerIds: list.map(w => w.id), onlyMissing });
-      if(!r.ok){ await uiNote('Could not make the PIN: ' + said(r) + '.'); return; }
+      if(!r.ok){ await uiNote('Could not make the PIN: ' + said(r) + '.'); drawStatus(); return; }
       const made = list.filter(w => r.pins[w.id]);
       await logAudit('payslip_pin', 'payslip', made.length === 1 ? made[0].id : 'many', made.length === 1 ? `New payslip PIN for ${made[0].name}` : `New payslip PINs for ${made.length} workers`);
       await load();
       const v = $s('sl-view'); if(!v) return;
-      v.innerHTML = `<div style="border:2px solid var(--amber);border-radius:12px;padding:14px;margin-top:14px;"><b>New PIN${made.length === 1 ? '' : 's'}: shown this once</b>
-        <div class="help">Give each person only their own. If one is lost, make a new one.</div>
-        ${made.map(w => `<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-top:1px solid var(--line);"><span>${escapeHtml(w.name)}</span><b class="mono" style="letter-spacing:2px;">${r.pins[w.id]}</b></div>`).join('')}
-        <div style="display:flex;gap:8px;margin-top:10px;"><button class="btn btn-primary btn-sm" id="sl-print" style="width:auto;">Print slips to cut</button><button class="btn btn-ghost btn-sm" id="sl-hide">Done, hide</button></div></div>`;
+      v.innerHTML = `<div style="border:2px solid var(--amber);border-radius:12px;padding:14px;margin-bottom:14px;"><b>Starting PIN${made.length === 1 ? '' : 's'}: shown this once</b>
+        <div class="help" style="margin:4px 0 10px;">Give each person only their own. The app makes them choose their own PIN the first time.</div>
+        <div style="display:flex;gap:8px;margin-bottom:10px;"><button class="btn btn-primary btn-sm" id="sl-print" style="width:auto;">Print slips to cut</button><button class="btn btn-ghost btn-sm" id="sl-hide" style="width:auto;">Done, hide</button></div>
+        ${made.map(w => `<div class="sl-pin"><span>${escapeHtml(w.name)}</span><b class="mono">${r.pins[w.id]}</b></div>`).join('')}</div>`;
       v.scrollIntoView({ behavior:'smooth', block:'start' });
       $s('sl-hide').onclick = () => { v.innerHTML = ''; };
       $s('sl-print').onclick = () => openPrintable(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Payslip PINs</title><style>body{font-family:Arial,sans-serif;margin:18px;color:#14213D;} .s{border:1px dashed #888;padding:14px 16px;break-inside:avoid;display:flex;justify-content:space-between;align-items:center;gap:20px;} small{color:#555;} b{font-size:22px;letter-spacing:4px;} button{margin:16px 0;padding:10px 20px;} @media print{button{display:none;}}</style></head><body>
-        ${made.map(w => `<div class="s"><div><strong>${escapeHtml(w.name)}</strong><br><small>Payslip PIN: Attendance app &rarr; My Payslips. Do not share it.<br>PIN slip gaji: app Attendance &rarr; Slip Gaji Saya. Jangan kongsi.</small></div><b>${r.pins[w.id]}</b></div>`).join('')}<button onclick="window.print()">Print</button></body></html>`);
+        ${made.map(w => `<div class="s"><div><strong>${escapeHtml(w.name)}</strong><br><small>Starting PIN. Attendance app &rarr; My Payslips, then choose your own PIN.<br>PIN permulaan. App Attendance &rarr; Slip Gaji Saya, kemudian pilih PIN anda sendiri.</small></div><b>${r.pins[w.id]}</b></div>`).join('')}<button onclick="window.print()">Print</button></body></html>`);
     }
     // ---- choosing and checking files ----
     $s('sl-files').onchange = async function(){
@@ -6339,7 +6412,7 @@
       drawFiles();
     };
     // Is the chosen worker's name printed inside the PDF? null = cannot tell.
-    const inside = x => { if(!x.workerId || !x.text || x.text.length < 5) return null; const n = nameWords(byId[x.workerId].name).filter(w => w.length > 1), run = x.text.join(''); return n.every(w => x.text.includes(w)) || run.includes(n.join('')); };
+    const inside = x => { if(!x.workerId || !x.text) return null; const n = nameWords(byId[x.workerId].name).filter(w => w.length > 1), run = x.text.join(''); return n.every(w => x.text.includes(w)) || run.includes(n.join('')) || (x.text.length < 5 ? null : false); };
     function problem(x){
       if(x.bad) return x.bad;
       if(!x.workerId) return x.how === 'many' ? 'More than one worker has this name. Choose one.' : 'No worker found with this name. Choose one.';
@@ -6351,9 +6424,10 @@
       if(!files.length || !$s('sl-list')) return;
       const ready = files.filter(x => x.state !== 'done' && !problem(x)), stuck = files.filter(x => x.state !== 'done' && problem(x));
       $s('sl-list').innerHTML = `<div style="margin-top:12px;">${files.map((x, i) => { const p = x.state === 'done' ? '' : problem(x), ins = inside(x), has = st && x.workerId && st.files[x.workerId] && x.state !== 'done';
-        return `<div style="padding:10px 0;border-top:1px solid var(--line);"><div style="font-size:12px;color:var(--muted);overflow-wrap:anywhere;">${escapeHtml(x.f.name)}</div>
-          <select data-sl-who="${i}" ${x.state === 'done' || x.bad || busy ? 'disabled' : ''} style="width:100%;margin-top:4px;"><option value="">Choose the worker…</option>${workers.map(w => `<option value="${escapeHtml(w.id)}"${w.id === x.workerId ? ' selected' : ''}>${escapeHtml(w.name)}</option>`).join('')}</select>
-          <div style="font-size:12px;margin-top:4px;">${x.state === 'done' ? '<b style="color:var(--green);">✓ Uploaded</b>' : p ? `<b style="color:var(--red);">${escapeHtml(p)}</b>` : `${ins === true ? '<span style="color:var(--green);font-weight:600;">✓ This name is printed inside the PDF</span>' : ins === false ? '<b style="color:var(--red);">⚠ This name was not found inside the PDF. Check it is the right person.</b>' : '<span style="color:var(--amber-dark);font-weight:600;">Could not read the PDF text. Check it yourself.</span>'}${has ? '<br><span style="color:var(--amber-dark);">Replaces the one already uploaded.</span>' : ''}`}${x.err ? `<br><b style="color:var(--red);">Not uploaded: ${escapeHtml(x.err)}</b>` : ''}</div></div>`; }).join('')}</div>
+        const ic = x.state === 'done' ? '✅' : p || ins === false || x.err ? '⚠️' : ins ? '✅' : '🔎';
+        return `<div class="sl-file"><div class="ic">${ic}</div><div class="fn">${escapeHtml(x.f.name)}</div><div class="bd">
+          <select data-sl-who="${i}" ${x.state === 'done' || x.bad || busy ? 'disabled' : ''}><option value="">Choose the worker…</option>${workers.map(w => `<option value="${escapeHtml(w.id)}"${w.id === x.workerId ? ' selected' : ''}>${escapeHtml(w.name)}</option>`).join('')}</select>
+          <div class="nt">${x.state === 'done' ? '<b style="color:var(--green);">Uploaded</b>' : p ? `<b style="color:var(--red);">${escapeHtml(p)}</b>` : `${ins === true ? '<span style="color:var(--green);font-weight:600;">This name is printed inside the PDF</span>' : ins === false ? '<b style="color:var(--red);">This name was not found inside the PDF. Check it is the right person.</b>' : '<span style="color:var(--amber-dark);font-weight:600;">Could not read the PDF text. Check it yourself.</span>'}${has ? '<br><span style="color:var(--amber-dark);">Replaces the one already uploaded.</span>' : ''}`}${x.err ? `<br><b style="color:var(--red);">Not uploaded: ${escapeHtml(x.err)}</b>` : ''}</div></div></div>`; }).join('')}</div>
         ${ready.length ? `<button class="btn btn-primary" id="sl-up" ${busy || !st ? 'disabled' : ''} style="margin-top:10px;">${busy ? 'Uploading…' : `Upload ${ready.length} payslip${ready.length === 1 ? '' : 's'} for ${slipMonth(month())}`}</button>` : ''}
         ${stuck.length ? `<div class="help" style="margin-top:8px;">${stuck.length} file${stuck.length === 1 ? '' : 's'} with a problem will not be uploaded.</div>` : ''}`;
       $s('sl-list').querySelectorAll('[data-sl-who]').forEach(s => s.onchange = () => { const x = files[+s.dataset.slWho]; x.workerId = s.value || null; x.how = 'chosen'; x.err = ''; drawFiles(); });
@@ -6376,6 +6450,7 @@
       $s('sl-month').disabled = $s('sl-files').disabled = false; $s('sl-files').value = ''; drawFiles(); await load();
       await uiNote(done.length === list.length ? `${done.length} payslip${done.length === 1 ? '' : 's'} uploaded.` : `${done.length} of ${list.length} uploaded. The others show the reason. Press Upload to try them again.`);
     }
+    $s('sl-q').oninput = drawStatus; $s('sl-f').onchange = drawStatus;
     $s('sl-month').onchange = () => { $s('sl-view').innerHTML = ''; drawFiles(); load(); };
     await load();
   }
@@ -7975,7 +8050,7 @@
       // A Cash PV half filled in, or a receiver signing one.
       if(document.getElementById('cpv-sign') || document.getElementById('ui-modal')) return true;
       // Temporary passwords or PINs on show: they cannot be shown again.
-      if(document.getElementById('rs-done') || document.getElementById('sl-hide')) return true;
+      if(document.getElementById('rs-done') || document.getElementById('sl-hide') || document.getElementById('slip-modal')) return true;
       if(['pc-desc','pc-amount','pc-count'].some(id => { const x = document.getElementById(id); return x && String(x.value || '').trim(); })) return true;
       if(['cpv-payto','cpv-amount'].some(id => { const x = document.getElementById(id); return x && String(x.value || '').trim(); })) return true;
       // A save or a GPS check under way: its button is greyed out meanwhile.
