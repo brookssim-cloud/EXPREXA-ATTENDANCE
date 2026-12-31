@@ -731,7 +731,7 @@
   // Bumped on every upload. Installed to the home screen, a phone can sit on
   // an old copy if it has not been online since; tapping this fetches the
   // current one rather than asking anyone to clear their browser.
-  const APP_BUILD = '2026-12-30a';
+  const APP_BUILD = '2026-12-31a';
   // The payslip script's address (ends in /exec). Not a secret. It is kept
   // here and not in Firebase, so nobody can point the PIN box somewhere else.
   const PAYSLIP_URL = 'https://script.google.com/macros/s/AKfycbxxQ-eQz8P8lVbDoM9wHXshPGiEfFkUzC2uW73GvgB81M1CinWAWkDLmIxNuOCHKGcQ6A/exec';
@@ -4618,9 +4618,10 @@
         btn.onclick = async () => {
           const w = allWorkers.find(x => x.id === btn.dataset.resign);
           if(!w) return;
-          if(!confirm(`Mark ${w.name} as resigned?\n\nThey will no longer appear on the clock-in or outsource screens, and any linked device is released. Every record they made — attendance, pay, outsource jobs — is kept exactly as it is, and they can be reinstated later.`)) return;
+          const owed = await unpaidWords(w.id);
+          if(!confirm(`Mark ${w.name} as resigned?\n\nThey will no longer appear on the clock-in or outsource screens, and any linked device is released. Every record they made — attendance, pay, outsource jobs — is kept exactly as it is, and they can be reinstated later.${owed}`)) return;
           btn.disabled = true; btn.textContent = 'Saving…';
-          const ok = await setWorkerResigned(w, true);
+          const ok = await setWorkerResigned(w, true); if(ok) await syncUnpaidGone([w]);
           if(!ok){ btn.disabled = false; btn.textContent = 'Resigned'; alert('Could not save — try again.'); return; }
           showResigned = true;
           drawList();
@@ -4632,7 +4633,7 @@
           if(!w) return;
           if(!confirm(`Reinstate ${w.name}? They will be able to clock in again.`)) return;
           btn.disabled = true; btn.textContent = 'Saving…';
-          const ok = await setWorkerResigned(w, false);
+          const ok = await setWorkerResigned(w, false); if(ok) await syncUnpaidGone([w]);
           if(!ok){ btn.disabled = false; btn.textContent = 'Reinstate'; alert('Could not save — try again.'); return; }
           drawList();
         };
@@ -5196,7 +5197,7 @@
   }
   function unpaidEntry(bag, w, name){
     const id = unpaidKey(w, name);
-    if(!bag[id]) bag[id] = { workerId: w ? w.id : null, name: (w && w.name) || name, term: (w && w.paymentTerm) || 'daily', days: [], problems: [] };
+    if(!bag[id]) bag[id] = { workerId: w ? w.id : null, name: (w && w.name) || name, term: (w && w.paymentTerm) || 'daily', gone: !!(w && w.resigned), days: [], problems: [] };
     return bag[id];
   }
   function addUnpaidBase(bag, log, findW){
@@ -5234,8 +5235,9 @@
       return e;
     }).filter(e => e.days.length || e.problems.length).sort((a,b) => b.overdue - a.overdue || a.name.localeCompare(b.name));
     res.base = tidy(res.base); res.out = tidy(res.out);
-    res.overdueBase = res.base.reduce((n,e) => n + e.overdue, 0);
-    res.overdueOut = res.out.reduce((n,e) => n + e.overdue, 0);
+    // Resigned people are kept apart, and out of the red number.
+    res.overdueBase = res.base.reduce((n,e) => n + (e.gone ? 0 : e.overdue), 0);
+    res.overdueOut = res.out.reduce((n,e) => n + (e.gone ? 0 : e.overdue), 0);
     // The oldest day still open. A clock-in nobody ever closes stops holding
     // it back after a month.
     const open = [];
@@ -5271,7 +5273,7 @@
     const make = cur => {
       const bagOf = (list, days) => { const bag = {}, gone = new Set(days);
         (list || []).forEach(e => { const w = findW(e.name, e.workerId);
-          bag[e.workerId || ('name:' + e.name)] = { workerId: e.workerId || null, name: e.name, term: (w && w.paymentTerm) || e.term,
+          bag[e.workerId || ('name:' + e.name)] = { workerId: e.workerId || null, name: e.name, term: (w && w.paymentTerm) || e.term, gone: w ? !!w.resigned : !!e.gone,
             days: e.days.filter(x => !gone.has(x.d)), problems: e.problems.filter(x => !gone.has(x.d)) }; });
         return bag; };
       const base = bagOf(cur.base, logDays), out = bagOf(cur.out, outDays);
@@ -5344,6 +5346,30 @@
     }
     window.__unpaidStale = true;       // look at the saved list again, not the copy in memory
   }
+  // Someone resigned or came back: move them on the saved list, nothing read again.
+  async function syncUnpaidGone(workers){
+    const by = {}; workers.forEach(w => { by[w.id] = !!w.resigned; });
+    try{
+      const res = await db.runTransaction(async tx => {
+        const d = await tx.get(unpaidDoc()), cur = d.exists ? d.data() : null; if(!cur || !cur.base || !cur.out) return null;
+        let n = 0; cur.base.concat(cur.out).forEach(e => { if(e.workerId in by && !!e.gone !== by[e.workerId]){ e.gone = by[e.workerId]; n++; } });
+        if(!n) return null;
+        finishUnpaid(cur, shiftDateStr()); cur.rev = (cur.rev || 0) + 1; tx.set(unpaidDoc(), cur); return cur;
+      });
+      if(res) paintUnpaidDots(res);
+    }catch(e){ console.error('resigned workers not moved on the unpaid list:', e); }
+    window.__unpaidStale = true;
+  }
+  // What a worker is still owed, in words, for the Resign question.
+  async function unpaidWords(id){
+    let u; try{ u = await getUnpaid(); }catch(e){ return ''; }
+    if(!u || u.failed) return '';
+    const day = x => x.d.slice(8) + '/' + x.d.slice(5, 7), say = [];
+    [['base', 'Base pay'], ['out', 'Outsource']].forEach(([k, t]) => { const e = u[k].find(x => x.workerId === id); if(!e) return;
+      if(e.days.length) say.push(`${t}: RM${e.total.toFixed(2)} (${e.days.map(day).join(', ')})`);
+      e.problems.forEach(x => say.push(`${t}: ${day(x)} ${x.why}`)); });
+    return say.length ? '\n\nSTILL UNPAID:\n' + say.join('\n') + '\n\nThis stays under "Resigned workers" on the pay tabs so it can still be paid.' : '';
+  }
   // One read while nothing has changed; otherwise only the changed days.
   async function getUnpaid(force){
     if(!force && !window.__unpaidStale && _unpaidMem && Date.now() - _unpaidMem.at < 180000) return _unpaidMem.res;
@@ -5402,22 +5428,19 @@
     const box = document.getElementById(boxId); if(!box) return;
     box.innerHTML = '<div class="empty">Checking for unpaid days…</div>';
     const res = await getUnpaid(force);
-    const list = kind === 'out' ? res.out : res.base;
+    const all = kind === 'out' ? res.out : res.base;
+    // Whoever has resigned since the list was saved is moved, once.
+    const ws = _workerCache || [], isGone = {}; ws.forEach(w => { isGone[w.id] = !!w.resigned; });
+    const goneNow = e => e.workerId in isGone ? isGone[e.workerId] : !!e.gone;
+    if(!res.failed && res.base.concat(res.out).some(e => goneNow(e) !== !!e.gone)) syncUnpaidGone(ws);
+    const list = all.filter(e => !goneNow(e)), left = all.filter(goneNow);
     const TERM = { daily:'Daily', weekly:'Weekly', monthly:'Monthly' };
     const payable = list.filter(e => e.days.length);
     const probs = list.filter(e => e.problems.length);
     const nDays = payable.reduce((n,e) => n + e.days.length, 0), total = payable.reduce((s,e) => s + e.total, 0);
-    const overdue = kind === 'out' ? res.overdueOut : res.overdueBase;
+    const overdue = payable.reduce((n,e) => n + e.overdue, 0);
     const fmtD = d => { const [y,m,dd] = d.split('-'); return dd + '/' + m; };
-    box.innerHTML = `
-      <h3>${overdue ? '⚠️' : '💰'} Unpaid ${kind === 'out' ? 'outsource' : 'worked'} days since ${fmtD(UNPAID_SINCE)}</h3>
-      ${kind === 'out' ? '' : '<div style="font-size:11px;color:var(--muted);margin:-4px 0 8px;">Monthly-paid staff are not listed — they are paid through payroll.</div>'}
-      <div style="font-size:11px;color:var(--muted);margin:-4px 0 8px;">Checked ${res.builtAt ? new Date(res.builtAt).toLocaleTimeString('en-GB', { timeZone:'Asia/Kuala_Lumpur', hour:'numeric', minute:'2-digit', hour12:true }) : ''} &middot; <a href="#" data-unpaid-recheck style="color:inherit;text-decoration:underline;">Check again</a></div>
-      ${res.failed ? `<div class="banner banner-err">Firebase refused this check, so the list below may be out of date. If the free daily reads are used up, it works again after 4pm.</div>` : ''}
-      ${!payable.length && !probs.length ? res.failed ? '' : `<div style="color:var(--green);font-weight:600;">✓ Every ${kind === 'out' ? 'approved outsource' : 'worked'} day up to ${kind === 'out' ? 'today' : 'yesterday'} is on a voucher.</div>` : `
-      <div class="help">${payable.length} worker${payable.length === 1 ? '' : 's'} &middot; ${nDays} day${nDays === 1 ? '' : 's'} &middot; RM${total.toFixed(2)}
-        ${overdue ? `&middot; <b style="color:var(--red);">${overdue} overdue</b>` : ''}. Tap <b>Pay these</b> to fill the dates below, then check and generate the PV as usual.</div>
-      ${payable.map(e => `
+    const row = e => `
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 0;border-top:1px solid var(--line);">
           <div style="min-width:0;">
             <div style="font-weight:600;">${escapeHtml(e.name)} <span style="font-size:11px;color:var(--muted);font-weight:400;">${TERM[e.term] || 'Daily'}</span>
@@ -5425,12 +5448,24 @@
             <div style="font-size:11.5px;color:var(--muted);">${e.days.length} day${e.days.length === 1 ? '' : 's'} &middot; RM${e.total.toFixed(2)} &middot; ${e.days.map(x => fmtD(x.d)).join(', ')}</div>
           </div>
           ${e.workerId ? `<button class="btn btn-sm" data-payfill="${e.workerId}" data-from="${e.days[0].d}" data-to="${e.days[e.days.length-1].d}" style="width:auto;white-space:nowrap;">Pay these</button>` : ''}
-        </div>`).join('')}
+        </div>`;
+    const prob = e => e.problems.map(p => `<div style="font-size:12px;">${escapeHtml(e.name)} &middot; ${fmtD(p.d)} &middot; ${escapeHtml(p.why)}</div>`).join('');
+    const leftDays = left.filter(e => e.days.length), leftSum = leftDays.reduce((t,e) => t + e.total, 0);
+    box.innerHTML = `
+      <h3>${overdue ? '⚠️' : '💰'} Unpaid ${kind === 'out' ? 'outsource' : 'worked'} days since ${fmtD(UNPAID_SINCE)}</h3>
+      ${kind === 'out' ? '' : '<div style="font-size:11px;color:var(--muted);margin:-4px 0 8px;">Monthly-paid staff are not listed — they are paid through payroll.</div>'}
+      <div style="font-size:11px;color:var(--muted);margin:-4px 0 8px;">Checked ${res.builtAt ? new Date(res.builtAt).toLocaleTimeString('en-GB', { timeZone:'Asia/Kuala_Lumpur', hour:'numeric', minute:'2-digit', hour12:true }) : ''} &middot; <a href="#" data-unpaid-recheck style="color:inherit;text-decoration:underline;">Check again</a></div>
+      ${res.failed ? `<div class="banner banner-err">Firebase refused this check, so the list below may be out of date. If the free daily reads are used up, it works again after 4pm.</div>` : ''}
+      ${!payable.length && !probs.length ? res.failed ? '' : `<div style="color:var(--green);font-weight:600;">✓ ${left.length ? 'For everyone still working, every' : 'Every'} ${kind === 'out' ? 'approved outsource' : 'worked'} day up to ${kind === 'out' ? 'today' : 'yesterday'} is on a voucher.</div>` : `
+      ${!payable.length ? '' : `<div class="help">${payable.length} worker${payable.length === 1 ? '' : 's'} &middot; ${nDays} day${nDays === 1 ? '' : 's'} &middot; RM${total.toFixed(2)} ${overdue ? `&middot; <b style="color:var(--red);">${overdue} overdue</b>` : ''}<br>Tap <b>Pay these</b> to fill the dates below, then check and generate the PV as usual.</div>`}
+      ${payable.map(row).join('')}
       ${probs.length ? `<div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(220,38,38,0.06);">
         <div style="font-size:12px;font-weight:700;color:var(--red);margin-bottom:4px;">Can't be paid until fixed</div>
-        ${probs.map(e => e.problems.map(p => `<div style="font-size:12px;">${escapeHtml(e.name)} &middot; ${fmtD(p.d)} &middot; ${escapeHtml(p.why)}</div>`).join('')).join('')}
+        ${probs.map(prob).join('')}
         <div style="font-size:11px;color:var(--muted);margin-top:4px;">${kind === 'out' ? 'Set the worker\'s outsource rate in Worker IDs.' : 'Fix the clock record in Clock Log.'}</div>
-      </div>` : ''}`}`;
+      </div>` : ''}`}
+      ${left.length ? `<details style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px;"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--muted);">Resigned workers (${left.length})${leftDays.length ? ` &middot; RM${leftSum.toFixed(2)} unpaid` : ''}</summary>
+        <div style="margin-top:8px;">${leftDays.map(row).join('')}${left.map(prob).join('')}</div></details>` : ''}`;
     box.querySelectorAll('[data-payfill]').forEach(b => b.onclick = () => fill(b.dataset.payfill, b.dataset.from, b.dataset.to));
     const re = box.querySelector('[data-unpaid-recheck]');
     if(re) re.onclick = (e) => { e.preventDefault(); drawUnpaidCard(kind, boxId, fill, true); };
